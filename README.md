@@ -7,7 +7,8 @@ by Anomaly, whose Dockerfile parser and image code it still uses.
 Put it first in PATH under the name `docker`, and scripts that call `docker` and `docker compose` run unchanged. Under the name
 `podman` it does the same for scripts written for rootless Podman.
 
-**It's new.** It runs the test suites it was built for, on x86-64 Linux. Don't give it data you have no copy of yet.
+**Unaudited, and made purely for fun and tests.** Nobody has reviewed its security. It runs the test suites it was built for, on
+x86-64 Linux. Don't use it in production, for programs you don't trust, or for data you have no copy of.
 
 ## Speed
 
