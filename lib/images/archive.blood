@@ -1,0 +1,338 @@
+/// Archives in files and pipes: for `ADD`, `docker save` and `docker load`.
+namespace images
+
+/// How a tar archive is packed, or nothing for any other file. `name` is what people call it.
+fn archive_packing(path: str, name: str) -> Option<Packing> needs { core.Host } fails { core.Failed } {
+    let fd = core.open_path(path, 0) ?? return .None
+    defer core.close(fd)
+    let start: Vec<u8> = Vec.filled(65536, 0u8)
+    // A folder can't be read.
+    let n = core.Sys.read(fd, mut start.slice_mut(0, 65536)) ?? return .None
+    let data = start.view_of()[0..n.to_u64()]
+    let packing = first_bytes(data)
+    match packing {
+        .Plain => if is_tar(data) { .Some(packing) } else { refuse_rare(data, name)?; .None },
+        .Gzip => {
+            let plain: Vec<u8> = []
+            let gzip = std.compress.gzip.Decoder.with_options(.{ max_out: 1048576 })
+            let _ = try gzip.push_bounded(data, 1024, mut plain)
+            // A small one comes out at the end.
+            if n < 65536 { let _ = try gzip.finish_bounded(1024, mut plain) }
+            if is_tar(plain) { .Some(packing) } else { .None }
+        },
+        // It can only be unpacked whole, so its name has to do.
+        .Zstd => if name.ends_with(".tar.zst") || name.ends_with(".tzst") { .Some(packing) } else { .None },
+    }
+}
+
+priv fn first_bytes(b: [u8]) -> Packing {
+    if b.len() > 3 && b[0] == 0x1F && b[1] == 0x8B { return .Gzip }
+    if b.len() > 3 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD { return .Zstd }
+    .Plain
+}
+
+priv fn is_tar(b: [u8]) -> bool { b.len() >= 512 && std.text.from_utf8_lossy(b[257..262]) == "ustar" }
+
+priv fn refuse_rare(b: [u8], name: str) fails { core.Failed } {
+    let packed = b.len() > 5 && ((b[0] == 0xFD && b[1] == '7' && b[2] == 'z') || (b[0] == 'B' && b[1] == 'Z' && b[2] == 'h'))
+    if packed { for end in [".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tbz"] { if name.lower().ends_with(end) { fail core.Failed { why: "ADD can't unpack $name in clot, only gzip and zstd: use COPY and RUN tar" } } } }
+}
+
+/// Unpacks an archive that isn't a layer into the open folder `root`.
+fn unpack_archive(path: str, packing: Packing, root: i32, owner: Option<core.Owner>) needs { core.Sys } fails { core.Failed } {
+    let i = Intake.into(root, -1, packing)
+    i.unpacker.ordinary = true
+    i.unpacker.owner = owner.clone()
+    read_file(path, mut i)?
+    i.end()?
+    i.unpacker.finish()?
+}
+
+/// `manifest.json` of an archive, in the way Docker and Podman both write and read.
+@derive(std.Json) priv struct Saved { Config: str, RepoTags: Option<Vec<str>> = .None, Layers: Vec<str> }
+
+/// `docker load`. Returns what to print.
+pub fn read_archive(p: core.Paths, path: str) -> Vec<str> needs { Host } fails { core.Failed } {
+    let dir = "${p.images()}/tmp/${core.new_id()?}"
+    core.make_dir(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let root = core.open_path(dir, core.O_DIRECTORY)?
+    defer core.close(root)
+    unpack_stream(path, root)?
+    let bad = core.Failed { why: "the archive has no manifest.json that lists its images, as `docker save` and `podman save` write it" }
+    let list = std.json.decode<Vec<Saved>>(text_in(root, "manifest.json") ?? fail bad) ?? fail bad
+    let out: Vec<str> = []
+    for s in list {
+        let r = take_saved(p, root, s)?
+        let tags = s.RepoTags ?? []
+        for t in tags {
+            save(p, read_name(t)?.full, r.clone())?
+            out.push("Loaded image: ${familiar(read_name(t)?.full)}")
+        }
+        if tags.len() > 0 { continue }
+        if names_of(p, r.image.id).len() == 0 { save(p, r.image.id, r.clone())? }
+        out.push("Loaded image ID: ${r.image.id}")
+    }
+    out
+}
+
+/// The whole archive may be packed too.
+priv fn unpack_stream(path: str, root: i32) needs { core.Sys } fails { core.Failed } {
+    let fd = core.open_path(path, 0)?
+    defer core.close(fd)
+    let buffer: Vec<u8> = Vec.filled(262144, 0u8)
+    let n = core.ok(try core.Sys.read(fd, mut buffer.slice_mut(0, 262144)), path)?.to_u64()
+    let i = Intake.into(root, -1, first_bytes(buffer.view_of()[0..n]))
+    i.unpacker.ordinary = true
+    while n > 0 {
+        i.feed(buffer.view_of()[0..n])?
+        n = core.ok(try core.Sys.read(fd, mut buffer.slice_mut(0, 262144)), path)?.to_u64()
+    }
+    i.end()?
+    i.unpacker.finish()?
+}
+
+priv fn text_in(root: i32, name: str) -> str needs { core.Sys } fails { core.Failed } {
+    let fd = core.ok(try core.open_in(root, name, 0), "open $name in the archive")?
+    defer core.close(fd)
+    core.read_up_to(fd, 16777216)?
+}
+
+/// Every path from the archive is opened within its folder, so that no link in it leads elsewhere.
+priv fn take_saved(p: core.Paths, root: i32, s: Saved) -> Record needs { Host } fails { core.Failed } {
+    let raw = text_in(root, s.Config)?
+    let image = read_config(raw)?
+    if image.layers.len() != s.Layers.len() { fail core.Failed { why: "config and manifest.json disagree on layers" } }
+    let layers: Vec<Layer> = []
+    for i in 0..s.Layers.len() {
+        let fd = core.ok(try core.open_in(root, s.Layers[i], 0), "open ${s.Layers[i]} in the archive")?
+        let file = "/proc/self/fd/$fd"
+        let packing = archive_packing(file, "${s.Layers[i]}.tar.zst")? ?? .Plain
+        let diff = image.layers[i].clone()
+        let (media, digest) = match packing {
+            .Plain => ("tar", diff.clone()),
+            .Gzip => ("gzip", digest_of(file)?),
+            .Zstd => ("zstd", digest_of(file)?),
+        }
+        layers.push(Layer { digest, diff, media, size: core.ok(try core.info_of(fd), file)?.size, file })
+    }
+    image.size = take_layers(p, .None, layers, true)?
+    Record { image, manifest: "", blobs: [keep(p, raw)?] }
+}
+
+priv fn digest_of(path: str) -> str needs { core.Sys } fails { core.Failed } {
+    let fd = core.open_path(path, 0)?
+    defer core.close(fd)
+    let sum = std.crypto.Sha256.new()
+    let buffer: Vec<u8> = Vec.filled(262144, 0u8)
+    while true {
+        let n = core.ok(try core.Sys.read(fd, mut buffer.slice_mut(0, 262144)), path)?.to_u64()
+        if n == 0 { break }
+        sum.update(buffer.view_of()[0..n])
+    }
+    "sha256:${std.enc.hex_32(sum.finish())}"
+}
+
+/// `docker save`, into a file or, with "", to standard output.
+pub fn write_archive(p: core.Paths, names: Vec<str>, file: str) needs { Host } fails { core.Failed } {
+    let dir = "${p.images()}/tmp/${core.new_id()?}"
+    core.make_dir(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    // An image that is asked for by two names goes in once, with both.
+    let ids: Vec<str> = []
+    let tags: Map<str, Vec<str>> = Map.new()
+    for name in names {
+        let r = need(p, name)?
+        if !ids.contains(r.image.id) { ids.push(r.image.id.clone()) }
+        let all = tags.get(r.image.id) ?? []
+        for t in names_given(p, name, r) { if !all.contains(t) { all.push(t.clone()) } }
+        tags.insert(r.image.id.clone(), all)
+    }
+    let parts: Map<str, str> = Map.new()
+    let list: Vec<Saved> = []
+    for id in ids { list.push(pack_image(p, need(p, id)?, tags.get(id) ?? [], dir, mut parts)?) }
+    let out = 1
+    // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    if file != "" { out = provide { std.mem.Arena } { core.ok(try core.Sys.open(core.cstr(file)?, 0x80241, 0o600), file)? } }
+    let order = parts.keys()
+    order.sort()
+    for name in order { put_file(out, name, parts.get(name) ?? "")? }
+    put_text(out, "manifest.json", std.json.encode(list))?
+    let end: Vec<u8> = []
+    oci.finish_tar(mut end)
+    let _ = core.ok(try core.write_all(out, end), "write the archive")?
+}
+
+/// The tags to write down: the name that was asked for, or none for an id.
+priv fn names_given(p: core.Paths, name: str, r: Record) -> Vec<str> needs { std.sys.Fs } {
+    let full = (try { read_name(name)?.full.clone() } catch { _ => "" })
+    if full.contains("@") || !names_of(p, r.image.id).contains(full) { [] } else { [familiar(full)] }
+}
+
+priv fn digits(digest: str) -> str { std.text.strip_prefix(digest, "sha256:") ?? digest.clone() }
+
+/// Finds or makes the packed layers, and adds them and the config to `parts`: their names in the archive, and where they are.
+priv fn pack_image(p: core.Paths, r: Record, tags: Vec<str>, dir: str, mut parts: Map<str, str>) -> Saved needs { Host } fails { core.Failed } {
+    let s = Saved { Config: "${digits(r.image.id)}.json", RepoTags: .Some(tags.clone()), Layers: [] }
+    if r.manifest != "" {
+        // As the registry had them.
+        let m = std.json.decode<Manifest>(std.sys.Fs.read_text(blob_file(p, r.manifest)) ?? "") ?? fail core.Failed { why: "the manifest of ${nice(r.image.id)} is gone: pull it again" }
+        for l in m.layers {
+            s.Layers.push("${digits(l.digest)}.tar")
+            parts.insert("${digits(l.digest)}.tar", blob_file(p, l.digest))
+        }
+        parts.insert(s.Config.clone(), blob_file(p, r.image.id))
+        return s
+    }
+    let sides: Vec<core.Side> = []
+    for diff in r.image.layers {
+        let side = core.split()?
+        if side.pid == 0 { side.finish_with(try pack_layer("${layer_dir(p, diff)}/fs", "$dir/${short(diff)}")) }
+        sides.push(side)
+    }
+    let diffs: Vec<str> = []
+    for side in sides { diffs.push(side.answer()?) }
+    for i in 0..diffs.len() {
+        s.Layers.push("${digits(diffs[i])}.tar")
+        parts.insert("${digits(diffs[i])}.tar", "$dir/${short(r.image.layers[i])}")
+    }
+    // A layer made here had no digest until now, so the image gets another id.
+    let old = std.sys.Fs.read_text(blob_file(p, r.image.id)) ?? fail core.Failed { why: "the config of ${nice(r.image.id)} is gone" }
+    let raw = old.clone()
+    if diffs != r.image.layers {
+        let image = read_config(old)?
+        image.layers = diffs.clone()
+        raw = write_config(image, shell_of(old))
+    }
+    s.Config = "${oci.digest(raw)}.json"
+    if (try std.sys.Fs.write_atomic("$dir/${s.Config}", std.bytes.of_str(raw))) is .Err(_) { fail core.Failed { why: "cannot write in $dir" } }
+    parts.insert(s.Config.clone(), "$dir/${s.Config}")
+    s
+}
+
+priv fn put_file(out: i32, name: str, path: str) needs { core.Host } fails { core.Failed } {
+    let fd = core.open_path(path, 0)?
+    defer core.close(fd)
+    let size = core.ok(try core.info_of(fd), path)?.size
+    put_header(out, name, size)?
+    core.copy_bytes(fd, out, name)?
+    let _ = core.ok(try core.write_all(out, padding(size)), "write the archive")?
+}
+
+priv fn put_text(out: i32, name: str, text: str) needs { core.Sys } fails { core.Failed } {
+    put_header(out, name, text.len())?
+    let _ = core.ok(try core.write_all(out, std.bytes.of_str(text)), "write the archive")?
+    let _ = core.ok(try core.write_all(out, padding(text.len())), "write the archive")?
+}
+
+priv fn put_header(out: i32, name: str, size: u64) needs { core.Sys } fails { core.Failed } {
+    let head: Vec<u8> = []
+    try { oci.header(mut head, oci.Entry { path: name.clone(), size }, [])? } catch { e => fail core.Failed { why: e.why } }
+    let _ = core.ok(try core.write_all(out, head), "write the archive")?
+}
+
+priv fn padding(size: u64) -> Vec<u8> { Vec.filled((512 - size % 512) % 512, 0u8) }
+
+/// Writes a layer's folder as the tar archive that registries and other engines take.
+priv struct Packer { out: i32, sum: std.crypto.Sha256, buffer: Vec<u8>, names: Vec<u8>, linked: Map<u64, str> }
+
+/// Returns its digest.
+priv fn pack_layer(folder: str, file: str) -> str needs { core.Host } fails { core.Failed } {
+    let out = provide { std.mem.Arena } { core.ok(try core.Sys.open(core.cstr(file)?, 0x80241, 0o600), file)? }
+    let k = Packer { out, sum: std.crypto.Sha256.new(), buffer: Vec.filled(262144, 0u8), names: Vec.filled(65536, 0u8), linked: Map.new() }
+    let dir = core.open_path(folder, core.O_DIRECTORY)?
+    k.add_all(dir, "")?
+    let end: Vec<u8> = []
+    oci.finish_tar(mut end)
+    k.write(end)?
+    core.close(out)
+    "sha256:${std.enc.hex_32(k.sum.finish())}"
+}
+
+priv fn Packer.write(mut k: Packer, data: [u8]) needs { core.Sys } fails { core.Failed } {
+    k.sum.update(data)
+    let _ = core.ok(try core.write_all(k.out, data), "pack a layer")?
+}
+
+priv fn Packer.head(mut k: Packer, e: oci.Entry, attributes: Vec<oci.Xattr>) needs { core.Sys } fails { core.Failed } {
+    let head: Vec<u8> = []
+    try { oci.header(mut head, e, attributes)? } catch { x => fail core.Failed { why: x.why } }
+    k.write(head)?
+}
+
+/// `at` is the folder's path, with a slash at the end unless it's the top.
+priv fn Packer.add_all(mut k: Packer, dir: i32, at: str) needs { core.Host } fails { core.Failed } {
+    let names: Vec<str> = [e.name.clone() for e in (std.sys.Fs.list("/proc/self/fd/$dir") ?? fail core.Failed { why: "cannot read a layer" })]
+    names.sort()
+    for name in names { k.add(dir, name, "$at$name")? }
+}
+
+priv fn Packer.add(mut k: Packer, dir: i32, name: str, path: str) needs { core.Host } fails { core.Failed } {
+    let i = core.ok(try core.info(dir, name), path)?
+    let e = oci.Entry { path: path.clone(), mode: i.mode, uid: i.uid.to_u64(), gid: i.gid.to_u64(), changed: std.num.max(i.changed, 0).to_u64() }
+    match i.kind {
+        .Folder => {
+            let inside = core.ok(try core.open_in(dir, name, core.O_DIRECTORY), path)?
+            defer core.close(inside)
+            e.path = "$path/"
+            e.kind = .Directory
+            let hides = false
+            k.head(e, k.attributes(inside, mut hides))?
+            // See `Unpacker.white_out`.
+            if hides { k.head(oci.Entry { path: "$path/.wh..wh..opq" }, [])? }
+            k.add_all(inside, "$path/")?
+        },
+        .File => {
+            if i.links > 1 {
+                if k.linked.lookup(i.inode) is .Some(first) {
+                    e.kind = .Hardlink
+                    e.link = first.clone()
+                    return k.head(e, [])?
+                }
+                k.linked.insert(i.inode, path.clone())
+            }
+            let file = core.ok(try core.open_in(dir, name, 0), path)?
+            defer core.close(file)
+            e.size = i.size
+            let hides = false
+            k.head(e, k.attributes(file, mut hides))?
+            k.add_bytes(file, i.size, path)?
+        },
+        .Link => {
+            e.kind = .Symlink
+            e.link = std.sys.Fs.read_link("/proc/self/fd/$dir/$name") ?? fail core.Failed { why: "cannot read the link $path" }
+            k.head(e, [])?
+        },
+        .Pipe => { e.kind = .Pipe; k.head(e, [])? },
+        // The only device in a layer is overlayfs's sign for a deleted file.
+        .Other => k.head(oci.Entry { path: "${path[0..path.len() - name.len()]}.wh.$name" }, [])?,
+    }
+}
+
+priv fn Packer.add_bytes(mut k: Packer, file: i32, size: u64, path: str) needs { core.Sys } fails { core.Failed } {
+    let left = size
+    while left > 0 {
+        let n = core.ok(try core.Sys.read(file, mut k.buffer.slice_mut(0, std.num.min(left, 262144))), "read $path")?.to_u64()
+        if n == 0 { fail core.Failed { why: "$path became shorter" } }
+        let data = std.mem.replace(mut k.buffer, [])
+        k.write(data.view_of()[0..n])?
+        k.buffer = data
+        left -= n
+    }
+    k.write(padding(size))?
+}
+
+/// `hides` is set when the folder hides what the layers below have in it.
+priv fn Packer.attributes(mut k: Packer, fd: i32, mut hides: bool) -> Vec<oci.Xattr> needs { core.Sys } {
+    let out: Vec<oci.Xattr> = []
+    let size = (core.Sys.flistxattr(fd, mut k.names.view_of_mut()) ?? return out).to_u64()
+    for name in std.text.from_utf8_lossy(k.names[0..size]).split("\0") {
+        if name == OPAQUE { hides = true }
+        if name == "" || name.contains(".overlay.") { continue }
+        let value: Vec<u8> = Vec.filled(65536, 0u8)
+        let n = provide { std.mem.Arena } { core.Sys.fgetxattr(fd, core.cstr(name) ?? continue, mut value.view_of_mut()) ?? continue }
+        value.truncate(n.to_u64())
+        out.push(oci.Xattr { name: name.clone(), value })
+    }
+    out
+}

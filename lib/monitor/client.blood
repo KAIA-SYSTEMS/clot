@@ -1,0 +1,100 @@
+/// The caller's side of `run` and `attach`: its stdio on one end, the monitor's socket on the other.
+namespace monitor
+
+/// Ctrl-P Ctrl-Q, which leaves a container running.
+struct Escape { armed: bool = false }
+
+/// True if these keys detach. Ctrl-P alone still reaches the program, together with the key after it.
+fn Escape.scan(mut e: Escape, keys: [u8]) -> bool {
+    for k in keys {
+        if e.armed && k == 17 { return true }
+        e.armed = k == 16
+    }
+    false
+}
+
+/// Copies until the container ends and returns its exit code.
+fn follow(p: core.Paths, id: str, door: i32, tty: bool, stdin: bool, sig_proxy: bool) -> i32 needs { core.Host } fails { core.Failed } {
+    core.unblock(door)?
+    // WINCH is 28. Without a terminal, the rest go to the container.
+    let caught = if sig_proxy && !tty { core.signals([1i32, 2, 3, 10, 12, 15, 28])? } else if tty { core.signals([1i32, 15, 28])? } else { core.signals([28i32])? }
+    let old: Option<core.Termios> = if tty && stdin { make_raw() } else { .None }
+    let result = try copy_both(p, id, door, tty, stdin, caught)
+    restore(old)
+    core.close(caught)
+    result?
+}
+
+fn copy_both(p: core.Paths, id: str, door: i32, tty: bool, stdin: bool, caught: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    let out = core.Queue.new()
+    let inbox = std.bytes.Bytes.new()
+    let keys = std.bytes.Bytes.new()
+    let escape = Escape {}
+    let reading = stdin
+    let interrupts: u64 = 0
+    if tty { say_size(mut out) }
+    while true {
+        let fds: Vec<core.PollFd> = [
+            core.watch(door, core.POLLIN | (if out.len() > 0 { core.POLLOUT } else { 0 })),
+            core.watch(if reading && out.len() < core.CHUNK { 0 } else { -1 }, core.POLLIN),
+            core.watch(caught, core.POLLIN),
+        ]
+        core.wait_any(mut fds, -1)
+        if fds[1].revents != 0 {
+            keys.clear()
+            if core.take(0, mut keys) is .None {
+                reading = false
+                frame(mut out, 'e', [])
+            } else if tty && escape.scan(keys) {
+                std.sys.Stdio.eprintln("read escape sequence\r")
+                return 0
+            } else {
+                frame(mut out, 'i', keys)
+            }
+        }
+        while fds[2].revents != 0 {
+            let n = core.next_signal(caught)
+            if n == 0 { break }
+            if n == 28 { say_size(mut out) } else if tty {
+                // The caller is being closed; its terminal still has to be put right on the way out.
+                return 128 + n
+            } else {
+                // Not through `door`, where it would wait behind input the command doesn't read.
+                let _ = try ask(p, id, 'k', [n.to_u8()])
+                if n == 2 || n == 15 { interrupts += 1 }
+                if interrupts == 3 { fail core.Failed { why: "got 3 SIGTERM/SIGINTs, forcefully exiting" } }
+            }
+        }
+        // The monitor may have said its last words and left, so a failed write isn't the end; reading is.
+        let _ = out.flush(door)
+        if fds[0].revents != 0 {
+            let over = core.take(door, mut inbox) is .None
+            if hand_out(mut inbox)? is .Some(code) { return code }
+            if over { fail core.Failed { why: "the container's monitor died", code: 125 } }
+        }
+    }
+    0
+}
+
+/// Writes what has arrived to the caller's stdout and stderr. Returns the exit code if that arrived too.
+fn hand_out(mut inbox: std.bytes.Bytes) -> Option<i32> needs { core.Sys } fails { core.Failed } {
+    let at: u64 = 0
+    while next_frame(inbox, at) is .Some(f) {
+        match f.kind {
+            'o' | 'e' => show(f.kind, inbox.view_range(f.from, f.to))?,
+            'x' => return .Some(inbox.byte(f.from).to_i32()),
+            _ => {},
+        }
+        at = f.to
+    }
+    inbox.consume(at)
+    .None
+}
+
+fn say_size(mut out: core.Queue) needs { core.Sys } {
+    let size = window()
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(size.rows)
+    body.push_u16_le(size.cols)
+    if size.rows > 0 { frame(mut out, 'w', body) }
+}

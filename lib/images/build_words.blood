@@ -1,0 +1,113 @@
+/// Words and variables in a Dockerfile.
+namespace images
+
+/// Splits an instruction's text into words, without their quotes and with the variables filled in. `whole` keeps it one word.
+fn read_words(text: str, vars: Map<str, str>, whole: bool = false) -> Vec<str> fails { core.Failed } {
+    let out: Vec<str> = []
+    let word = ""
+    let open = false
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if !whole && quote == 0 && (b == ' ' || b == '\t') {
+            if open { out.push(word.clone()) }
+            word = ""
+            open = false
+            at += 1
+            continue
+        }
+        open = true
+        if (b == '"' || b == '\'') && (quote == 0 || quote == b) {
+            quote = if quote == 0 { b } else { 0 }
+            at += 1
+            continue
+        }
+        if b == '$' && quote != '\'' { word.push(variable(text, mut at, vars)?); continue }
+        if b == '\\' && quote != '\'' && at + 1 < text.len() {
+            let next = text.byte(at + 1)
+            if quote == 0 || next == '"' || next == '$' || next == '\\' { at += 1 }
+        }
+        word.push(character(text, mut at))
+    }
+    if quote != 0 { fail core.Failed { why: "unexpected end of statement while looking for matching quote: $text" } }
+    if open { out.push(word) }
+    out
+}
+
+/// Fills in the variables and changes nothing else, for the text of a heredoc. `\$` is a dollar.
+fn fill_in(text: str, vars: Map<str, str>) -> str fails { core.Failed } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '$' { out.push(variable(text, mut at, vars)?); continue }
+        if text.byte(at) == '\\' && at + 1 < text.len() && text.byte(at + 1) == '$' { at += 1 }
+        out.push(character(text, mut at))
+    }
+    out
+}
+
+/// The character at `at`, which moves past it.
+priv fn character(text: str, mut at: u64) -> str {
+    let from = at
+    at += 1
+    while !text.is_char_boundary(at) { at += 1 }
+    text[from..at].clone()
+}
+
+/// `$X`, `${X}`, `${X:-default}`, `${X:+other}`, `${X:?message}`; without the colon only an unset variable counts.
+priv fn variable(text: str, mut at: u64, vars: Map<str, str>) -> str fails { core.Failed } {
+    at += 1
+    let braces = at < text.len() && text.byte(at) == '{'
+    if braces { at += 1 }
+    let from = at
+    while at < text.len() && (std.text.is_ascii_alnum(text.byte(at)) || text.byte(at) == '_') { at += 1 }
+    let name = text[from..at].clone()
+    if !braces { return if name == "" { "$$" } else { vars.get(name) ?? "" } }
+    let bad = core.Failed { why: "unsupported modifier in substitution: $text" }
+    let start = at
+    let depth: u64 = 1
+    while at < text.len() {
+        if text.byte(at) == '{' { depth += 1 }
+        if text.byte(at) == '}' { depth -= 1 }
+        if depth == 0 { break }
+        at += 1
+    }
+    if depth != 0 || name == "" { fail bad }
+    let rest = text[start..at].clone()
+    at += 1
+    if rest == "" { return vars.get(name) ?? "" }
+    let colon = rest.starts_with(":")
+    let sign = if colon { 1u64 } else { 0u64 }
+    if rest.len() <= sign { fail bad }
+    let there = vars.contains(name) && !(colon && (vars.get(name) ?? "") == "")
+    let other = rest[sign + 1..rest.len()].clone()
+    match rest.byte(sign) {
+        '-' => if there { vars.get(name) ?? "" } else { fill_in(other, vars)? },
+        '+' => if there { fill_in(other, vars)? } else { "" },
+        '?' => if there { vars.get(name) ?? "" } else { fail core.Failed { why: "$name: ${fill_in(other, vars)?}" } },
+        _ => fail bad,
+    }
+}
+
+/// `--name=value` words at the start of an instruction, and the text after them.
+struct Flags { flags: Vec<(str, str)>, rest: str }
+
+fn read_step_flags(text: str) -> Flags {
+    let rest = text.trim().clone()
+    let flags: Vec<(str, str)> = []
+    while rest.starts_with("--") {
+        let end = std.num.min(rest.find(" ") ?? rest.len(), rest.find("\t") ?? rest.len())
+        let word = rest[2..end].clone()
+        let equals = word.find("=") ?? word.len()
+        flags.push((word[0..equals].clone(), if equals < word.len() { word[equals + 1..word.len()].clone() } else { "true" }))
+        rest = rest[end..rest.len()].trim().clone()
+    }
+    Flags { flags, rest }
+}
+
+/// `["a", "b"]`, or None when it isn't that: then it's a line for the shell.
+fn json_words(text: str) -> Option<Vec<str>> {
+    if !text.starts_with("[") { return .None }
+    (try std.json.decode<Vec<str>>(text)).ok()
+}

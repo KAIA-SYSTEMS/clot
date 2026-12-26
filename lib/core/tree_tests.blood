@@ -1,0 +1,39 @@
+namespace core
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+test "a tree is copied into one that exists, with links, modes and times" {
+    provide { std.sys.SystemFs, Sys } {
+        let top = "target/test-tree"
+        let _ = try std.sys.Fs.remove_tree(top)
+        for dir in ["a/deep", "b/deep"] { make_dir("$top/$dir")? }
+        for (path, text) in [("a/deep/new", "new"), ("a/deep/both", "ours"), ("b/deep/both", "theirs"), ("b/deep/old", "old"), ("a/tool", "run"), ("a/empty", "")] {
+            std.sys.Fs.write_atomic("$top/$path", std.bytes.of_str(text))?
+        }
+        let from = open_path("$top/a", O_DIRECTORY)?
+        let to = open_path("$top/b", O_DIRECTORY)?
+        provide { std.mem.Arena } {
+            let _ = Sys.symlinkat(c"/etc/passwd", from, c"link")?
+            let _ = Sys.symlinkat(c"/nowhere", to, c"tool")?
+            let _ = Sys.chmod(cstr("$top/a/tool")?, 0o755)?
+            let _ = Sys.utimensat(from, c"tool", Times { read_s: 5, read_ns: 0, changed_s: 5, changed_ns: 7 }, 0)?
+        }
+        // Someone who isn't root can only give files to themselves.
+        let me = info(from, ".")?
+        copy_contents(from, to, CopyRules { owner: .Some(Owner { uid: me.uid, gid: me.gid }) })?
+        assert text_of("$top/b/deep/new") == "new"
+        assert text_of("$top/b/deep/both") == "ours"
+        assert text_of("$top/b/deep/old") == "old"
+        assert std.sys.Fs.read_link("$top/b/link")? == "/etc/passwd"
+        let tool = info(to, "tool")?
+        assert tool.kind == .File && tool.mode == 0o755 && tool.changed == 5 && tool.changed_ns == 7
+        assert info(to, "empty")?.size == 0
+
+        copy_tree(from, "tool", to, "other", CopyRules { owner: .Some(Owner { uid: me.uid, gid: me.gid }), mode: .Some(0o600) })?
+        assert info(to, "other")?.mode == 0o600
+        // A folder never replaces a file, nor goes through a link.
+        assert (try copy_tree(from, "deep", to, "link", CopyRules {})) is .Err(_)
+        close(from)
+        close(to)
+    }
+}

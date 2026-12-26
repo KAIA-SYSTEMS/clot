@@ -1,0 +1,247 @@
+/// The container's name server, 127.0.0.11 as with Docker. Its sockets are opened inside the container's network
+/// namespace, so only the container can ask, but they are read by its monitor, which lives in the host's. So there is no
+/// shared resolver process, and who asks is always known.
+namespace net
+
+const NAME_SERVER: str = "127.0.0.11"
+
+/// Descriptors, -1 when the container has no networks.
+pub struct Names {
+    udp: i32 = -1
+    tcp: i32 = -1
+    /// In the host's namespace: carries questions about everything else to the host's own name servers.
+    out: i32 = -1
+    asked: Vec<Asked> = []
+    next: u64 = 0
+}
+
+/// A question passed on: `id` is the one it went out with, `theirs` the container's.
+struct Asked { id: u16, theirs: u16, from: core.SockAddr, len: u32 }
+
+struct Question { name: str, kind: u16, end: u64 }
+
+pub fn Names.none() -> Names { Names {} }
+
+pub fn Names.close(mut n: Names) needs { core.Sys } {
+    for fd in [n.udp, n.tcp, n.out] { if fd >= 0 { core.close(fd) } }
+    n.udp = -1
+    n.tcp = -1
+    n.out = -1
+    n.asked.clear()
+}
+
+/// Reads one question from `udp` and answers it or passes it on.
+pub fn Names.take_question(mut n: Names, p: core.Paths, c: core.Container, ends: Vec<core.Endpoint>) needs { core.Host } {
+    let data: [u8; 4096] = [0; 4096]
+    let from = core.SockAddr { bytes: [0; 128] }
+    let len = core.CInt { value: 128 }
+    let size = core.Sys.recvfrom(n.udp, mut data[0..4096], 0, mut from, mut len) ?? return
+    let q = std.bytes.Bytes.new()
+    q.push_bytes(data[0..size.to_u64()])
+    let to = len.value.to_u32()
+    if answer(p, c, ends, q) is .Some(reply) {
+        let _ = try core.Sys.sendto(n.udp, reply, 0, from, to)
+        return
+    }
+    if !n.pass_on(c, mut q, from, to) { let _ = try core.Sys.sendto(n.udp, refuse(q, 2), 0, from, to) }
+}
+
+/// Asks every name server at once; the first answer wins. False if none could be asked.
+priv fn Names.pass_on(mut n: Names, c: core.Container, mut q: std.bytes.Bytes, from: core.SockAddr, len: u32) -> bool needs { core.Host } {
+    let random = std.sys.Random.bytes(2) ?? return false
+    let a = Asked { id: (random[0].to_u16() << 8) | random[1].to_u16(), theirs: number(q, 0), from, len }
+    q.put_u16_be(0, a.id)
+    let sent = false
+    for server in servers(c) { if (try core.Sys.sendto(n.out, q, 0, server.raw, server.len)) is .Ok(_) { sent = true } }
+    // The oldest questions make room; nobody waits for those any more.
+    if n.asked.len() < 512 { n.asked.push(a) } else { n.asked[n.next % 512] = a }
+    n.next += 1
+    sent
+}
+
+/// Reads one answer from outside and hands it to whoever asked.
+pub fn Names.take_answer(mut n: Names) needs { core.Host } {
+    let data: [u8; 4096] = [0; 4096]
+    let size = core.Sys.recv(n.out, mut data[0..4096], 0) ?? return
+    if size < 12 { return }
+    let id = (data[0].to_u16() << 8) | data[1].to_u16()
+    for i in 0..n.asked.len() {
+        if n.asked[i].id != id { continue }
+        let a = n.asked.swap_remove(i) ?? return
+        data[0] = (a.theirs >> 8).to_u8()
+        data[1] = (a.theirs & 255).to_u8()
+        let _ = try core.Sys.sendto(n.udp, data[0..size.to_u64()], 0, a.from, a.len)
+        return
+    }
+}
+
+/// Serves one connection, for answers too long for a datagram. It may wait, so call it in a child.
+pub fn serve_connection(client: i32, p: core.Paths, c: core.Container, ends: Vec<core.Endpoint>) needs { core.Host } fails { core.Failed } {
+    wait_mode(client)?
+    while read_message(client)? is .Some(q) {
+        let reply = answer(p, c, ends, q) ?? ask_over_tcp(c, q) ?? refuse(q, 2)
+        write_message(client, reply)?
+    }
+}
+
+priv fn ask_over_tcp(c: core.Container, q: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { core.Host } {
+    for server in servers(c) {
+        // SOCK_STREAM | SOCK_CLOEXEC
+        let fd = core.Sys.socket(INET, 0x80001, 0) ?? continue
+        defer core.close(fd)
+        if (try wait_mode(fd)) is .Err(_) || (try core.Sys.connect(fd, server.raw, server.len)) is .Err(_) { continue }
+        if (try write_message(fd, q)) is .Err(_) { continue }
+        if (read_message(fd) ?? .None) is .Some(reply) { return .Some(reply.clone()) }
+    }
+    .None
+}
+
+/// Reads and writes wait, but no longer than five seconds.
+priv fn wait_mode(fd: i32) needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.fcntl(fd, 4, 0), "fcntl")?
+    // SOL_SOCKET, SO_RCVTIMEO and SO_SNDTIMEO
+    for option in [20i32, 21] { let _ = core.ok(try core.Sys.setsockopt_time(fd, 1, option, core.Rlimit { soft: 5, hard: 0 }, 16), "setsockopt")? }
+}
+
+/// Over TCP every message follows its length in two bytes.
+priv fn read_message(fd: i32) -> Option<std.bytes.Bytes> needs { core.Sys } fails { core.Failed } {
+    let head = std.bytes.Bytes.new()
+    if !read_exactly(fd, mut head, 2) { return .None }
+    let body = std.bytes.Bytes.new()
+    if !read_exactly(fd, mut body, number(head, 0).to_u64()) { return .None }
+    .Some(body)
+}
+
+priv fn read_exactly(fd: i32, mut into: std.bytes.Bytes, size: u64) -> bool needs { core.Sys } {
+    into.resize(size, 0)
+    let got: u64 = 0
+    while got < size {
+        let n = core.Sys.read(fd, mut into.slice_mut(got, size)) ?? return false
+        if n == 0 { return false }
+        got += n.to_u64()
+    }
+    true
+}
+
+priv fn write_message(fd: i32, m: std.bytes.Bytes) needs { core.Sys } fails { core.Failed } {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(m.len().to_u16())
+    out.push_bytes(m)
+    core.ok(try core.write_all(fd, out), "write an answer")?
+}
+
+/// What clot itself knows: containers on the same networks. None means that someone outside has to be asked.
+priv fn answer(p: core.Paths, c: core.Container, ends: Vec<core.Endpoint>, q: std.bytes.Bytes) -> Option<std.bytes.Bytes> needs { core.Host } {
+    let question = read_question(q) ?? return .Some(refuse(q, 1))
+    let ips = lookup(p, ends, question.name)
+    if ips.len() > 0 {
+        // An IPv6 question gets an empty answer, which means "it exists, but not like that".
+        return .Some(reply(q, question, if question.kind == 1 { ips } else { [] }))
+    }
+    if has_way_out(p, ends) { .None } else { .Some(refuse(q, 2)) }
+}
+
+priv fn has_way_out(p: core.Paths, ends: Vec<core.Endpoint>) -> bool needs { std.sys.Fs } {
+    for n in core.networks(p) { for e in ends { if e.network == n.name && !n.internal { return true } } }
+    false
+}
+
+/// Addresses of the containers called `name` on any of these networks. "db.shop" is also db on the network shop, unless
+/// someone there goes by the whole name.
+fn lookup(p: core.Paths, ends: Vec<core.Endpoint>, name: str) -> Vec<u32> needs { core.Host } {
+    let out = called(p, ends, name)
+    if out.len() > 0 { return out }
+    for e in ends {
+        let plain = std.text.strip_suffix(name, ".${std.text.ascii_lower_str(e.network)}") ?? continue
+        out.append_move(called(p, [e.clone()], plain))
+    }
+    out
+}
+
+priv fn called(p: core.Paths, ends: Vec<core.Endpoint>, name: str) -> Vec<u32> needs { core.Host } {
+    let out: Vec<u32> = []
+    for e in ends {
+        for lease in (std.sys.Fs.list(leases(p, e.network)) ?? []) {
+            let ip = parse_ip(lease.name) ?? continue
+            let id = std.sys.Fs.read_text("${leases(p, e.network)}/${lease.name}") ?? continue
+            let other = core.load_container(p, id) ?? continue
+            if has_name(other, e.network, name) && core.alive(p, id) { out.push(ip) }
+        }
+    }
+    out
+}
+
+/// Whether `name`, in small letters, means this container on this network.
+priv fn has_name(c: core.Container, network: str, name: str) -> bool {
+    let names: Vec<str> = [c.name.clone(), c.hostname.clone(), core.short(c.id)]
+    for a in c.networks { if a.network == network { for alias in a.aliases { names.push(alias.clone()) } } }
+    for n in names { if std.text.ascii_lower_str(n) == name { return true } }
+    false
+}
+
+/// `--dns`, or the host's own. Read every time, since a laptop changes networks. IPv4 only.
+priv fn servers(c: core.Container) -> Vec<Address> needs { std.sys.Fs } {
+    let named = c.dns.clone()
+    if named.len() == 0 {
+        for line in (std.sys.Fs.read_text("/etc/resolv.conf") ?? "").lines() {
+            let server = std.text.strip_prefix(line, "nameserver ") ?? continue
+            named.push(server.trim().clone())
+        }
+    }
+    let out: Vec<Address> = []
+    for server in named { if parse_ip(server) is .Some(ip) { out.push(address(ip, 53)) } }
+    out
+}
+
+priv fn number(b: [u8], at: u64) -> u16 { if b.len() < at + 2 { 0 } else { (b[at].to_u16() << 8) | b[at + 1].to_u16() } }
+
+/// The one question of a DNS message, its name in small letters.
+fn read_question(q: [u8]) -> Option<Question> {
+    if q.len() < 12 || number(q, 4) != 1 { return .None }
+    let name = std.bytes.Bytes.new()
+    let at: u64 = 12
+    while true {
+        if at >= q.len() { return .None }
+        let size = q[at].to_u64()
+        at += 1
+        if size == 0 { break }
+        // Longer means a pointer, which has no business in a question.
+        if size > 63 || at + size > q.len() { return .None }
+        if name.len() > 0 { name.push_byte('.') }
+        for i in at..at + size { name.push_byte(q[i]) }
+        at += size
+    }
+    if at + 4 > q.len() { return .None }
+    .Some(Question { name: std.text.ascii_lower_str(std.text.from_utf8_lossy(name)), kind: number(q, at), end: at + 4 })
+}
+
+fn reply(q: [u8], question: Question, ips: Vec<u32>) -> std.bytes.Bytes {
+    let out = head(q, 0, ips.len().to_u16())
+    out.push_bytes(q[12..question.end])
+    for ip in ips {
+        // The name again, as a pointer to the question; type A, class IN, good for five seconds, four bytes.
+        for n in [0xC00Cu16, 1, 1, 0, 5, 4] { out.push_u16_be(n) }
+        out.push_u32_be(ip)
+    }
+    out
+}
+
+/// An answer that is only an error: 1 for a bad question, 2 for "can't tell".
+fn refuse(q: [u8], code: u16) -> std.bytes.Bytes {
+    let out = head(q, code, 0)
+    let end = if read_question(q) is .Some(question) { question.end } else { 12 }
+    if end > 12 { out.push_bytes(q[12..end]) } else { out.put_u16_be(4, 0) }
+    out
+}
+
+/// Id, flags (an answer, recursion as asked and available) and counts.
+priv fn head(q: [u8], code: u16, answers: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for n in [number(q, 0), 0x8080 | (number(q, 2) & 0x0100) | code, 1, answers, 0, 0] { out.push_u16_be(n) }
+    out
+}
+
+/// Opens 127.0.0.11 in the network namespace this process is in.
+priv fn open_name_server(kind: i32) -> i32 needs { core.Sys } fails { core.Failed } {
+    core.ok(try open_on(kind, address(parse_ip(NAME_SERVER) ?? 0, 53)), "open the container's name server")?
+}

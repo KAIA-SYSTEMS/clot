@@ -1,0 +1,398 @@
+/// Turns the tar stream of a layer into a folder that overlayfs can stack on others. The library's tar reader isn't used
+/// because it drops extended attributes (file capabilities, which `ping` needs) and refuses archives with devices.
+namespace images
+
+const OPAQUE: str = "user.overlay.opaque"
+priv const SEALED: u64 = 0x20000 // O_NOFOLLOW
+
+priv struct Attribute { name: str, value: std.bytes.Bytes }
+
+priv struct Entry {
+    name: str = ""
+    link: str = ""
+    kind: u8 = '0'
+    mode: u32 = 0
+    uid: u64 = 0
+    gid: u64 = 0
+    changed: i64 = 0
+    size: u64 = 0
+    attributes: Vec<Attribute> = []
+}
+
+priv enum Contents { File, Extra, Ignored }
+priv struct Folder { path: str, changed: i64 }
+
+struct Unpacker {
+    /// The layer's folder.
+    root: i32
+    /// The folder of the last entry, kept open for its neighbours.
+    parent: i32 = -1
+    parent_path: str = ""
+    block: std.bytes.Bytes
+    /// What the current entry holds, and how much of it and of its padding is still to come.
+    contents: Contents = .Ignored
+    left: u64 = 0
+    pad: u64 = 0
+    file: i32 = -1
+    entry: Entry
+    /// Long names and attributes come as an entry of their own, before the one they describe.
+    extra: std.bytes.Bytes
+    next: Entry
+    folders: Vec<Folder> = []
+    ended: bool = false
+    /// Bytes in files, for the size people see.
+    size: u64 = 0
+    /// An archive like any other instead of a layer: `.wh.x` is only a name.
+    ordinary: bool = false
+    /// Everything belongs to them, whatever the archive says.
+    owner: Option<core.Owner> = .None
+}
+
+fn Unpacker.new(root: i32) -> Unpacker { Unpacker { root, block: std.bytes.Bytes.new(), entry: Entry {}, extra: std.bytes.Bytes.new(), next: Entry {} } }
+
+/// Takes the next piece of the stream, cut anywhere.
+fn Unpacker.feed(mut u: Unpacker, data: [u8]) needs { core.Sys } fails { core.Failed } {
+    let at: u64 = 0
+    while at < data.len() && !u.ended {
+        let rest = data.len() - at
+        if u.left > 0 {
+            let n = std.num.min(u.left, rest)
+            match u.contents {
+                .File => core.ok(try core.write_all(u.file, data[at..at + n]), "write ${u.entry.name}")?,
+                .Extra => u.extra.push_bytes(data[at..at + n]),
+                .Ignored => (),
+            }
+            u.left -= n
+            at += n
+            if u.left == 0 { u.end_contents()? }
+        } else if u.pad > 0 {
+            let n = std.num.min(u.pad, rest)
+            u.pad -= n
+            at += n
+        } else {
+            let n = std.num.min(512 - u.block.len(), rest)
+            u.block.push_bytes(data[at..at + n])
+            at += n
+            if u.block.len() == 512 {
+                u.begin()?
+                u.block.clear()
+            }
+        }
+    }
+}
+
+/// Call once after the last piece. Folder times come last, since filling a folder changes them.
+fn Unpacker.finish(mut u: Unpacker) needs { core.Sys } fails { core.Failed } {
+    if u.left > 0 || u.block.len() > 0 { fail broken("it ends in the middle of ${u.entry.name}") }
+    while u.folders.len() > 0 {
+        let f = u.folders.pop() ?? break
+        // O_DIRECTORY and read only
+        let fd = core.ok(try core.open_in(u.root, if f.path == "" { "." } else { f.path }, core.O_DIRECTORY | SEALED), f.path)?
+        let _ = try core.Sys.futimens(fd, times(f.changed))
+        core.close(fd)
+    }
+    if u.parent >= 0 { core.close(u.parent) }
+}
+
+priv fn broken(why: str) -> core.Failed { core.Failed { why: "broken layer: $why" } }
+
+priv fn times(s: i64) -> core.Times { core.Times { read_s: s, read_ns: 0, changed_s: s, changed_ns: 0 } }
+
+priv fn Unpacker.begin(mut u: Unpacker) needs { core.Sys } fails { core.Failed } {
+    if u.block.byte(0) == 0 && u.block.byte(156) == 0 && u.block.byte(148) == 0 {
+        u.ended = true
+        return
+    }
+    let size = number(u.block, 124, 12)
+    let kind = u.block.byte(156)
+    u.left = size
+    u.pad = (512 - size % 512) % 512
+    if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' {
+        if size > 1048576 { fail broken("too many attributes") }
+        u.extra.clear()
+        u.contents = .Extra
+        u.entry = Entry { kind }
+        return
+    }
+    let e = Entry {
+        kind, mode: number(u.block, 100, 8).to_u32() & 0o7777, uid: number(u.block, 108, 8), gid: number(u.block, 116, 8),
+        changed: number(u.block, 136, 12).to_i64(), size, name: text(u.block, 0, 100)?, link: text(u.block, 157, 100)?,
+    }
+    // "ustar" and a NUL: long names are cut in two. GNU's own format uses that place for times.
+    if u.block.byte(257) == 'u' && u.block.byte(262) == 0 {
+        let front = text(u.block, 345, 155)?
+        if front != "" { e.name = "$front/${e.name}" }
+    }
+    let better = std.mem.replace(mut u.next, Entry {})
+    if better.name != "" { e.name = better.name.clone() }
+    if better.link != "" { e.link = better.link.clone() }
+    if better.uid != 0 { e.uid = better.uid }
+    if better.gid != 0 { e.gid = better.gid }
+    if better.changed != 0 { e.changed = better.changed }
+    if better.size != 0 {
+        e.size = better.size
+        u.left = better.size
+        u.pad = (512 - better.size % 512) % 512
+    }
+    e.attributes = better.attributes
+    if u.owner is .Some(o) {
+        e.uid = o.uid.to_u64()
+        e.gid = o.gid.to_u64()
+    }
+    u.contents = .Ignored
+    u.entry = e
+    u.create()?
+    if u.left == 0 { u.end_contents()? }
+}
+
+priv fn Unpacker.end_contents(mut u: Unpacker) needs { core.Sys } fails { core.Failed } {
+    match u.contents {
+        .File => u.end_file()?,
+        .Extra => match u.entry.kind {
+            'x' => read_records(u.extra, mut u.next)?,
+            'L' => u.next.name = text(u.extra, 0, u.extra.len())?,
+            'K' => u.next.link = text(u.extra, 0, u.extra.len())?,
+            // Defaults for the whole archive; only `git archive` writes them, with nothing we need.
+            _ => (),
+        },
+        .Ignored => (),
+    }
+    u.contents = .Ignored
+}
+
+/// Lines of "<length> <key>=<value>\n".
+priv fn read_records(data: std.bytes.Bytes, mut e: Entry) fails { core.Failed } {
+    let at: u64 = 0
+    while at < data.len() {
+        let size: u64 = 0
+        let i = at
+        while i < data.len() && data.byte(i) >= '0' && data.byte(i) <= '9' {
+            size = size * 10 + (data.byte(i) - '0').to_u64()
+            i += 1
+        }
+        let end = at + size
+        if i >= data.len() || size < 5 || end > data.len() { fail broken("bad attributes") }
+        let equals = i + 1
+        while equals < end && data.byte(equals) != '=' { equals += 1 }
+        if equals >= end { fail broken("bad attributes") }
+        let key = std.text.from_utf8_lossy(data.view_range(i + 1, equals))
+        let value = data.view_range(equals + 1, end - 1)
+        match key {
+            "path" => e.name = text(value, 0, value.len())?,
+            "linkpath" => e.link = text(value, 0, value.len())?,
+            "size" => e.size = decimal(value),
+            "uid" => e.uid = decimal(value),
+            "gid" => e.gid = decimal(value),
+            "mtime" => e.changed = decimal(value).to_i64(),
+            _ => {
+                let name = std.text.strip_prefix(key, "SCHILY.xattr.") ?? ""
+                if name != "" && !name.contains(".overlay.") {
+                    let copy = std.bytes.Bytes.new()
+                    copy.push_bytes(value)
+                    e.attributes.push(Attribute { name, value: copy })
+                }
+            },
+        }
+        at = end
+    }
+}
+
+/// Up to the first character that isn't a digit; fractions of a second are dropped.
+priv fn decimal(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+priv fn text(b: [u8], from: u64, size: u64) -> str fails { core.Failed } {
+    let end = from
+    while end < from + size && b[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(b[from..end]) ?? fail broken("a name isn't UTF-8")
+}
+
+/// Octal digits, or binary when the first bit is set.
+priv fn number(b: [u8], from: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    if b[from] & 0x80 != 0 {
+        for i in from + 1..from + size { n = (n << 8) | b[i].to_u64() }
+        return n
+    }
+    for i in from..from + size { if b[i] >= '0' && b[i] <= '7' { n = n * 8 + (b[i] - '0').to_u64() } }
+    n
+}
+
+/// The path without `.` and doubled or outer slashes.
+priv fn plain_path(name: str) -> str fails { core.Failed } {
+    let parts: Vec<str> = []
+    for part in name.split("/") {
+        if part == ".." { fail broken("$name leads outside") }
+        if part != "" && part != "." { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn cut(path: str) -> (str, str) {
+    match try path.rfind("/") {
+        .Ok(i) => (path[0..i].clone(), path[i + 1..path.len()].clone()),
+        .Err(_) => ("", path.clone()),
+    }
+}
+
+/// Opens the folder an entry goes into. Folders the archive never mentions are made as Docker makes them.
+priv fn Unpacker.open_parent(mut u: Unpacker, path: str) needs { core.Sys } fails { core.Failed } {
+    if u.parent >= 0 && u.parent_path == path { return }
+    if u.parent >= 0 { core.close(u.parent) }
+    u.parent = -1
+    u.parent = u.folder(path)?
+    u.parent_path = path.clone()
+}
+
+priv fn Unpacker.folder(u: Unpacker, path: str) -> i32 needs { core.Sys } fails { core.Failed } {
+    if (try core.open_in(u.root, if path == "" { "." } else { path }, core.O_PATH | core.O_DIRECTORY)) is .Ok(fd) { return fd }
+    let (above, name) = cut(path)
+    let parent = u.folder(above)?
+    defer core.close(parent)
+    provide { std.mem.Arena } { let _ = core.ok(try core.Sys.mkdirat(parent, core.cstr(name)?, 0o755), "create $path")? }
+    core.ok(try core.open_in(u.root, path, core.O_PATH | core.O_DIRECTORY), path)?
+}
+
+priv fn Unpacker.create(mut u: Unpacker) needs { core.Sys } fails { core.Failed } {
+    let path = plain_path(u.entry.name)?
+    let (above, name) = cut(path)
+    if path == "" {
+        if u.entry.kind == '5' { u.end_folder("", u.root, ".")? }
+        return
+    }
+    u.open_parent(above)?
+    if name.starts_with(".wh.") && !u.ordinary { return u.white_out(name)? }
+    provide { std.mem.Arena } {
+        let at = core.cstr(name)?
+        match u.entry.kind {
+            '5' => u.make_folder(path, name)?,
+            '2' => {
+                u.clear_way(name)?
+                let _ = core.ok(try core.Sys.symlinkat(core.cstr(u.entry.link)?, u.parent, at), "link $path")?
+                u.own(at)?
+                // AT_SYMLINK_NOFOLLOW
+                let _ = try core.Sys.utimensat(u.parent, at, times(u.entry.changed), 0x100)
+            },
+            '1' => {
+                let (from, old) = cut(plain_path(u.entry.link)?)
+                let folder = u.folder(from)?
+                defer core.close(folder)
+                u.clear_way(name)?
+                let _ = core.ok(try core.Sys.linkat(folder, core.cstr(old)?, u.parent, at, 0), "link $path to ${u.entry.link}")?
+            },
+            '6' => {
+                u.clear_way(name)?
+                let _ = core.ok(try core.Sys.mknodat(u.parent, at, 0o10000 | u.entry.mode, 0), "create $path")?
+                u.own(at)?
+            },
+            // Devices take a real root. Containers get their own /dev.
+            '3' | '4' => (),
+            '0' | '7' | 0 => {
+                u.file = u.open_file(name)?
+                u.contents = .File
+            },
+            _ => fail broken("$path is of an unknown kind"),
+        }
+    }
+}
+
+/// Anything of that name from earlier in this layer is replaced.
+priv fn Unpacker.clear_way(u: Unpacker, name: str) needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } { let _ = try core.Sys.unlinkat(u.parent, core.cstr(name)?, 0) }
+}
+
+priv fn Unpacker.open_file(u: Unpacker, name: str) -> i32 needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        // O_WRONLY | O_CREAT | O_EXCL
+        let flags = (0xC1 | SEALED | core.O_CLOEXEC).to_i32()
+        let first = try core.Sys.openat(u.parent, core.cstr(name)?, flags, u.entry.mode)
+        if first is .Ok(fd) { return fd }
+        u.clear_way(name)?
+        core.ok(try core.Sys.openat(u.parent, core.cstr(name)?, flags, u.entry.mode), "create ${u.entry.name}")?
+    }
+}
+
+/// In this order: a write takes capabilities and the set-user bit away, and so does a new owner.
+priv fn Unpacker.end_file(mut u: Unpacker) needs { core.Sys } fails { core.Failed } {
+    let e = u.entry
+    if mapped(e) {
+        let _ = core.ok(try core.Sys.fchown(u.file, e.uid.to_u32(), e.gid.to_u32()), "own ${e.name}")?
+    }
+    if mapped(e) || e.mode & 0o6000 != 0 { let _ = core.ok(try core.Sys.fchmod(u.file, e.mode), "chmod ${e.name}")? }
+    for a in e.attributes {
+        // Not every file system or user namespace takes all of them.
+        provide { std.mem.Arena } { let _ = try core.Sys.fsetxattr(u.file, core.cstr(a.name)?, a.value, 0) }
+    }
+    let _ = try core.Sys.futimens(u.file, times(e.changed))
+    core.close(u.file)
+    u.file = -1
+    u.size += e.size
+}
+
+/// Someone other than root, whom the user's subordinate ids can stand for.
+priv fn mapped(e: Entry) -> bool { (e.uid != 0 || e.gid != 0) && e.uid < 65536 && e.gid < 65536 }
+
+priv fn Unpacker.own(u: Unpacker, at: std.ffi.CStr) needs { core.Sys } fails { core.Failed } {
+    let e = u.entry
+    if mapped(e) { let _ = core.ok(try core.Sys.fchownat(u.parent, at, e.uid.to_u32(), e.gid.to_u32(), 0x100), "own ${e.name}")? }
+}
+
+priv fn Unpacker.make_folder(mut u: Unpacker, path: str, name: str) needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        let at = core.cstr(name)?
+        let hides = false
+        if (try core.Sys.mkdirat(u.parent, at, 0o755)) is .Err(_) && !u.is_folder(at) {
+            // It takes the place of a file or a deletion, so nothing below shows through.
+            u.clear_way(name)?
+            let _ = core.ok(try core.Sys.mkdirat(u.parent, at, 0o755), "create $path")?
+            hides = true
+        }
+        u.end_folder(path, u.parent, name)?
+        if hides { u.hide_below(name)? }
+    }
+}
+
+priv fn Unpacker.is_folder(u: Unpacker, at: std.ffi.CStr) -> bool needs { core.Sys } {
+    let fd = core.Sys.openat(u.parent, at, (core.O_PATH | core.O_DIRECTORY | SEALED).to_i32(), 0) ?? return false
+    core.close(fd)
+    true
+}
+
+priv fn Unpacker.end_folder(mut u: Unpacker, path: str, parent: i32, name: str) needs { core.Sys } fails { core.Failed } {
+    let e = u.entry
+    provide { std.mem.Arena } {
+        let fd = core.ok(try core.Sys.openat(parent, core.cstr(name)?, (core.O_DIRECTORY | core.O_CLOEXEC).to_i32(), 0), path)?
+        defer core.close(fd)
+        if mapped(e) { let _ = core.ok(try core.Sys.fchown(fd, e.uid.to_u32(), e.gid.to_u32()), "own $path")? }
+        let _ = core.ok(try core.Sys.fchmod(fd, e.mode), "chmod $path")?
+    }
+    u.folders.push(Folder { path: path.clone(), changed: e.changed })
+}
+
+/// ".wh.name" deletes `name` of the layers below; ".wh..wh..opq" deletes all they have in this folder.
+/// overlayfs says the first with a device 0:0 of that name and the second with an attribute.
+priv fn Unpacker.white_out(mut u: Unpacker, mark: str) needs { core.Sys } fails { core.Failed } {
+    if mark == ".wh..wh..opq" { return u.hide_below(".")? }
+    if mark.starts_with(".wh..wh.") { return }
+    let name = mark[4..mark.len()]
+    provide { std.mem.Arena } {
+        let at = core.cstr(name)?
+        if (try core.Sys.mknodat(u.parent, at, 0o20000, 0)) is .Ok(_) { return }
+        // This layer has its own; only what lies below has to go. For a file that is already so.
+        if u.is_folder(at) { u.hide_below(name)? }
+    }
+}
+
+priv fn Unpacker.hide_below(u: Unpacker, name: str) needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        let fd = core.ok(try core.Sys.openat(u.parent, core.cstr(name)?, (core.O_DIRECTORY | core.O_CLOEXEC).to_i32(), 0), name)?
+        defer core.close(fd)
+        let _ = core.ok(try core.Sys.fsetxattr(fd, core.cstr(OPAQUE)?, b"y", 0), "mark $name")?
+    }
+}

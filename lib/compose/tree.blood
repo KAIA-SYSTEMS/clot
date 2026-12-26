@@ -1,0 +1,130 @@
+/// A Compose file as nested lists and tables. Every value is text: what it means depends on where it stands.
+namespace compose
+
+enum Node {
+    Nothing,
+    Text { text: str },
+    List { items: Vec<Node> },
+    Table { names: Vec<str>, values: Vec<Node> },
+}
+
+fn read_yaml(text: str, file: str) -> Node fails { core.Failed } {
+    let doc = try { yaml.parse(text)? } catch { e => fail core.Failed { why: "yaml: line ${e.line}: ${e.msg} ($file)" } }
+    let root = doc.root_id() ?? return .Nothing
+    from_doc(doc, root)?
+}
+
+priv fn from_doc(doc: yaml.Doc, id: yaml.NodeId) -> Node fails { core.Failed } {
+    let at = doc.resolve(id) ?? fail core.Failed { why: "yaml: unknown anchor" }
+    if doc.tag(at) is .Some(tag) {
+        let name = std.text.from_utf8_lossy(tag)
+        if name.contains("!reset") || name.contains("!override") { fail core.Failed { why: "the $name tag isn't supported by clot" } }
+    }
+    match doc.kind(at) {
+        .Map => table_from(doc, at)?,
+        .Seq => {
+            let items: Vec<Node> = []
+            for i in 0..doc.child_count(at) { items.push(from_doc(doc, doc.at(at, i) ?? continue)?) }
+            .List { items }
+        },
+        _ => {
+            let text = doc.as_str(at) ?? ""
+            let plain = doc.scalar_style(at) == .Plain
+            if plain && (text == "" || text == "~" || text == "null") { .Nothing } else { .Text { text } }
+        },
+    }
+}
+
+/// `<<` brings in the entries of other tables that aren't written out here.
+priv fn table_from(doc: yaml.Doc, at: yaml.NodeId) -> Node fails { core.Failed } {
+    let out = empty_table()
+    let brought: Vec<Node> = []
+    for i in 0..doc.pair_count(at) {
+        let key = doc.at(at, i * 2) ?? continue
+        let name = doc.as_str(doc.resolve(key) ?? key) ?? ""
+        let value = from_doc(doc, doc.at(at, i * 2 + 1) ?? continue)?
+        if name != "<<" { out.set(name, value); continue }
+        if value is .List { items } { for t in items { brought.push(t.clone()) } } else { brought.push(value) }
+    }
+    for other in brought { for (name, value) in other.entries() { if out.get(name) is .None { out.set(name, value) } } }
+    out
+}
+
+fn empty_table() -> Node { .Table { names: [], values: [] } }
+fn text_node(text: str) -> Node { .Text { text: text.clone() } }
+
+/// None when it isn't there, or this isn't a table.
+fn Node.get(n: Node, name: str) -> Option<Node> {
+    if n is .Table { names, values } { for i in 0..names.len() { if names[i] == name { return .Some(values[i].clone()) } } }
+    .None
+}
+
+fn Node.set(mut n: Node, name: str, value: Node) {
+    let names: Vec<str> = []
+    let values: Vec<Node> = []
+    let found = false
+    for (old, was) in n.entries() {
+        names.push(old.clone())
+        values.push(if old == name { value.clone() } else { was.clone() })
+        if old == name { found = true }
+    }
+    if !found { names.push(name.clone()); values.push(value.clone()) }
+    n = .Table { names, values }
+}
+
+fn Node.entries(n: Node) -> Vec<(str, Node)> {
+    let out: Vec<(str, Node)> = []
+    if n is .Table { names, values } { for i in 0..names.len() { out.push((names[i].clone(), values[i].clone())) } }
+    out
+}
+
+/// A list's items; one lone value counts as a list of itself, as many Compose fields allow.
+fn Node.items(n: Node) -> Vec<Node> {
+    match n { .Nothing => [], .List { items } => items.clone(), _ => { let one: Vec<Node> = [n.clone()]; one } }
+}
+
+/// The text, or "" for anything else.
+fn Node.text(n: Node) -> str { if n is .Text { text } { text.clone() } else { "" } }
+
+fn Node.text_of(n: Node, name: str) -> str { (n.get(name) ?? Node.Nothing).text() }
+fn Node.is_on(n: Node, name: str) -> bool { let t = n.text_of(name); t == "true" || t == "yes" || t == "on" || t == "1" }
+fn Node.list_of(n: Node, name: str) -> Vec<Node> { (n.get(name) ?? Node.Nothing).items() }
+fn Node.texts_of(n: Node, name: str) -> Vec<str> { [i.text() for i in n.list_of(name)] }
+
+/// YAML that any reader takes: texts are quoted unless they are plain words.
+fn Node.to_yaml(n: Node, depth: u64) -> str {
+    let space = "  ".repeat(depth)
+    match n {
+        .Nothing => " null\n",
+        .Text { text } => " ${quoted(text)}\n",
+        .List { items } => {
+            if items.len() == 0 { return " []\n" }
+            let out = "\n"
+            for i in items { out.push("$space-${if i is .Table { .. } { indented(i, depth + 1) } else { i.to_yaml(depth + 1) }}") }
+            out
+        },
+        .Table { names, values } => {
+            if names.len() == 0 { return " {}\n" }
+            let out = "\n"
+            for i in 0..names.len() { out.push("$space${quoted(names[i])}:${values[i].to_yaml(depth + 1)}") }
+            out
+        },
+    }
+}
+
+/// A table as a list's item: its first line follows the dash.
+priv fn indented(n: Node, depth: u64) -> str {
+    let text = n.to_yaml(depth)
+    if !text.starts_with("\n") { return text }
+    " ${text[1 + depth * 2..text.len()]}"
+}
+
+priv fn quoted(text: str) -> str {
+    let plain = text != "" && !text.ends_with(" ") && (std.text.is_ascii_alnum(text.byte(0)) || text.starts_with("/") || text.starts_with("_"))
+    let harmless = std.bytes.of_str("_-./ =@+,()")
+    for b in std.bytes.of_str(text) { if !std.text.is_ascii_alnum(b) && !harmless.contains(b) { plain = false } }
+    let special = ["true", "false", "yes", "no", "on", "off", "null"]
+    for s in special { if text.lower() == s { plain = false } }
+    if (try std.num.parse_f64(text)) is .Ok(_) { plain = false }
+    if plain { text.clone() } else { std.json.encode(text) }
+}

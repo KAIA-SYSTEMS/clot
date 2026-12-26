@@ -1,0 +1,94 @@
+/// Docker's way of writing options: `-it`, `-p80:80`, `--name=x`, `--name x`.
+namespace clot
+
+/// A command that was typed wrong, shown without Docker's "Error response from daemon".
+struct Usage { why: str, code: u8 = 1 }
+
+/// What was typed: the options by their long names, and the other words.
+struct Given { command: str, words: Vec<str>, options: Map<str, Vec<str>> = Map.new() }
+
+fn Given.on(g: Given, name: str) -> bool { let v = g.last(name); v != "" && v != "false" && v != "0" }
+fn Given.has(g: Given, name: str) -> bool { g.options.contains(name) }
+fn Given.all(g: Given, name: str) -> Vec<str> { g.options.get(name) ?? [] }
+fn Given.last(g: Given, name: str) -> str {
+    let all = g.all(name)
+    if all.len() == 0 { "" } else { all[all.len() - 1].clone() }
+}
+
+/// At least this many words besides the options.
+fn Given.need(g: Given, least: u64) fails { Usage } {
+    if g.words.len() >= least { return }
+    let many = if least == 1 { "1 argument" } else { "$least arguments" }
+    fail Usage { why: "docker: 'docker ${g.command}' requires at least $many\n\nSee 'docker ${g.command} --help' for more information" }
+}
+
+/// One option: its short letter or "", its name, and whether a value follows.
+priv struct Option_ { short: str, name: str, value: bool }
+
+/// `known` lists the options: "i,interactive" is a switch and "p,publish=" takes a value; those without a short form are only
+/// the name. With `mixed`, options may follow the first word; for `run` and `exec` they belong to the container's command.
+fn read_flags(command: str, args: Vec<str>, known: str, mixed: bool = true) -> Given fails { Usage } {
+    let all = [option(o) for o in known.split(" ") if o != ""]
+    let g = Given { command: command.clone(), words: [] }
+    let at: u64 = 0
+    while at < args.len() {
+        let a = args[at].clone()
+        at += 1
+        if a == "--" { g.words.append_move(args.slice(at, args.len())); break }
+        if a == "-" || !a.starts_with("-") {
+            if mixed { g.words.push(a); continue }
+            g.words.append_move(args.slice(at - 1, args.len()))
+            break
+        }
+        if a.starts_with("--") { g.long(all, a, args, mut at)? } else { g.short(all, a, args, mut at)? }
+    }
+    g
+}
+
+priv fn option(text: str) -> Option_ {
+    let name = std.text.strip_suffix(text, "=") ?? text.clone()
+    let value = name.len() < text.len()
+    if name.len() > 2 && name.byte(1) == ',' { return Option_ { short: name[0..1].clone(), name: name[2..name.len()].clone(), value } }
+    Option_ { short: "", name, value }
+}
+
+priv fn Given.add(mut g: Given, name: str, value: str) {
+    let all = g.options.get(name) ?? []
+    all.push(value.clone())
+    g.options.insert(name.clone(), all)
+}
+
+priv fn Given.long(mut g: Given, all: Vec<Option_>, a: str, args: Vec<str>, mut at: u64) fails { Usage } {
+    let equals = a.find("=") ?? a.len()
+    let name = a[2..equals].clone()
+    if name == "help" { fail Usage { why: "Usage:  docker ${g.command} [OPTIONS]\n\nOptions:\n${list_options(all)}", code: 0 } }
+    for o in all {
+        if o.name != name { continue }
+        if equals < a.len() { return g.add(name, a[equals + 1..a.len()].clone()) }
+        if !o.value { return g.add(name, "true") }
+        return g.add(name, g.following(args, mut at, "--$name")?)
+    }
+    fail Usage { why: "unknown flag: --$name\n\nRun 'docker ${g.command} --help' for more information", code: 125 }
+}
+
+priv fn Given.following(g: Given, args: Vec<str>, mut at: u64, name: str) -> str fails { Usage } {
+    if at == args.len() { fail Usage { why: "flag needs an argument: $name\n\nRun 'docker ${g.command} --help' for more information", code: 125 } }
+    at += 1
+    args[at - 1].clone()
+}
+
+priv fn Given.short(mut g: Given, all: Vec<Option_>, a: str, args: Vec<str>, mut at: u64) fails { Usage } {
+    for i in 1..a.len() {
+        let letter = if a.byte(i) < 128 { a[i..i + 1].clone() } else { a[i..a.len()].clone() }
+        let found: Option<Option_> = .None
+        for o in all { if o.short == letter { found = .Some(o.clone()) } }
+        let o = found ?? fail Usage { why: "unknown shorthand flag: '$letter' in $a\n\nRun 'docker ${g.command} --help' for more information", code: 125 }
+        if !o.value { g.add(o.name, "true"); continue }
+        if i + 1 == a.len() { return g.add(o.name, g.following(args, mut at, "'$letter' in $a")?) }
+        return g.add(o.name, std.text.strip_prefix(a[i + 1..a.len()], "=") ?? a[i + 1..a.len()].clone())
+    }
+}
+
+priv fn list_options(all: Vec<Option_>) -> str {
+    std.text.join(["  ${if o.short == "" { "   " } else { "-${o.short}," }} --${o.name}${if o.value { " value" } else { "" }}" for o in all], "\n")
+}

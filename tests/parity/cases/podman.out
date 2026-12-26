@@ -1,0 +1,127 @@
+--- keep-id
+$ run --rm --userns=keep-id:uid=2000,gid=2000 -v N/mine:/w --tmpfs /t alpine:3.22 sh -c id; ls -ln /w; touch /w/new; touch /etc/x; ls -ldn / /etc /root /t /dev; cat /proc/self/NAME
+uid=2000 gid=2000 groups=2000
+total 4
+-rw-r--r-- 1 2000 2000 3 DATE f
+touch: /etc/x: Permission denied
+drwxr-xr-x 1 0 0 10 DATE /
+drwxr-xr-x 5 0 0 340 DATE /dev
+drwxr-xr-x 1 0 0 22 DATE /etc
+drwx------ 1 0 0 0 DATE /root
+drwxrwxrwt 2 0 0 40 DATE /t
+ 0 2000 1
+ 2000 0 1
+ 1 1 1999
+ 2001 2001 63536
+code 0
+new is the caller's
+$ run --rm --userns=keep-id -v N/mine:/w alpine:3.22 sh -c touch /w/mine; [ "$(stat -c %u /w/f)" = "$(id -u)" ] && echo same
+same
+code 0
+mine is the caller's
+$ run --rm --userns=keep-id:uid=2000,gid=2000 --user 0 -v N/mine:/w alpine:3.22 sh -c id -u; ls -ln /w/f; touch /w/root
+0
+-rw-r--r-- 1 2000 2000 3 DATE /w/f
+code 0
+root belongs to someone else
+$ exec N-k sh -c id -u; touch /data/deep/a && ls -ln /data/deep
+2000
+total 0
+-rw-r--r-- 1 2000 2000 0 DATE a
+code 0
+$ exec -u root N-k sh -c id -u; chown 2000: /data /root; kill -0 1 && echo may signal; grep CapEff /proc/self/status
+0
+may signal
+CapEff:	00000000a80425fb
+code 0
+$ exec N-k touch /data/b
+code 0
+$ exec -u root N-k ls /tmp/f
+/tmp/f
+code 0
+$ run --rm --userns=keep-id --network container:N-k alpine:3.22 sh -c ip -o -4 addr show eth0 | wc -l
+1
+code 0
+$ run --rm --userns=host --network container:N-k alpine:3.22 sh -c ip -o -4 addr show eth0 | wc -l
+1
+code 0
+$ exec -u root N-k ls -lnd /etc/passwd
+-rw-r--r-- 1 0 0 702 DATE /etc/passwd
+code 0
+$ exec N-k id -u
+2000
+code 0
+$ run --rm --userns=keep-id:uid=70000 alpine:3.22 true
+docker: --userns=keep-id:uid=70000 isn't supported by clot, only keep-id and keep-id:uid=1000,gid=1000
+code 125
+$ run --rm --userns=auto alpine:3.22 true
+docker: --userns=auto isn't supported by clot, only keep-id and keep-id:uid=1000,gid=1000
+code 125
+--- exists, rm
+$ container exists N-k
+code 0
+$ container exists N-no
+code 1
+$ image exists alpine:3.22
+code 0
+$ image exists N-no
+code 1
+$ rm -f -t 0 --depend N-k
+N-k
+code 0
+$ container exists N-g
+code 1
+$ rm --ignore N-k
+code 0
+$ rm N-k
+Error response from daemon: No such container: N-k
+code 1
+--- pasta
+hello
+$ run --rm --network pasta:--ipv4-only alpine:3.22 sh -c ip route | grep -c default
+1
+code 0
+$ run --rm --network pasta:--mtu,9000 alpine:3.22 true
+docker: pasta's --mtu isn't supported by clot
+code 125
+--- volumes in memory, and unnamed ones
+$ volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=8m N-t
+N-t
+code 0
+$ run --rm -v N-t:/y alpine:3.22 sh -c df -h /y | tail -1; cat /y/f; head -c 9000000 /dev/zero > /y/big
+tmpfs 8.0M 4.0K 8.0M 0% /y
+shared
+head: standard output: I/O error
+code 1
+$ volume rm N-t
+Error response from daemon: remove N-t: volume is in use - [ID64]
+code 1
+$ volume rm -f N-t
+N-t
+code 0
+$ volume create --opt type=nfs N-t
+docker: clot has volumes in a folder of its own or with --opt type=tmpfs, and no other kind
+code 1
+1
+--- a slice
+/clotparity.slice/clot-
+$ exec N-s cat /sys/fs/cgroup/memory.max
+67108864
+code 0
+$ pause N-s
+N-s
+code 0
+$ unpause N-s
+N-s
+code 0
+2
+$ run --rm --cgroup-parent /x alpine:3.22 true
+docker: --cgroup-parent takes the name of one of your systemd slices, such as app.slice
+code 125
+$ unshare id -u
+0
+code 0
+$ unshare false
+code 1
+--- stderr
+--- exit 0

@@ -1,0 +1,98 @@
+/// The kernel's network settings, through an AF_NETLINK socket. The socket belongs to the network namespace
+/// the process was in when it was opened.
+namespace net
+
+const REQUEST: u16 = 0x5 // NLM_F_REQUEST | NLM_F_ACK
+const CREATE: u16 = 0x605 // ... | NLM_F_CREATE | NLM_F_EXCL
+const REPLACE: u16 = 0x505 // ... | NLM_F_CREATE | NLM_F_REPLACE
+
+fn open_netlink() -> i32 needs { core.Sys } fails { core.Failed } {
+    // AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE
+    core.ok(try core.Sys.socket(16, 0x80003, 0), "open netlink")?
+}
+
+/// Starts a message; `finish` fills in its length.
+fn message(kind: u16, flags: u16) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.with_capacity(256)
+    m.push_u32_le(0)
+    m.push_u16_le(kind)
+    m.push_u16_le(flags)
+    m.push_u64_le(1)
+    m
+}
+
+/// `struct ifinfomsg`. `up` also sets IFF_UP.
+fn link_header(mut m: std.bytes.Bytes, index: u32, up: bool) {
+    m.push_u32_le(0)
+    m.push_u32_le(index)
+    m.push_u32_le(if up { 1 } else { 0 })
+    m.push_u32_le(if up { 1 } else { 0 })
+}
+
+/// `struct rtmsg` and `struct fib_rule_hdr`, which share a layout. AF_INET.
+fn route_header(mut m: std.bytes.Bytes, prefix: u8, table: u8, protocol: u8, scope_: u8, kind: u8) {
+    for b in [2u8, prefix, 0, 0, table, protocol, scope_, kind] { m.push_byte(b) }
+    m.push_u32_le(0)
+}
+
+fn attribute(mut m: std.bytes.Bytes, kind: u16, value: [u8]) {
+    m.push_u16_le((value.len() + 4).to_u16())
+    m.push_u16_le(kind)
+    m.push_bytes(value)
+    while m.len() % 4 != 0 { m.push_byte(0) }
+}
+
+fn attribute_u32(mut m: std.bytes.Bytes, kind: u16, value: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(value)
+    attribute(mut m, kind, b)
+}
+
+/// An address goes out with its first byte first.
+fn attribute_ip(mut m: std.bytes.Bytes, kind: u16, ip: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(ip)
+    attribute(mut m, kind, b)
+}
+
+fn attribute_name(mut m: std.bytes.Bytes, kind: u16, name: str) { attribute(mut m, kind, std.bytes.of_str("$name\0")) }
+
+/// Opens a nested attribute and returns where it starts, for `end_nested`.
+fn nested(mut m: std.bytes.Bytes, kind: u16) -> u64 {
+    let at = m.len()
+    m.push_u16_le(0)
+    m.push_u16_le(kind)
+    at
+}
+
+fn end_nested(mut m: std.bytes.Bytes, at: u64) { m.put_u16_le(at, (m.len() - at).to_u16()) }
+
+/// Sends one message and waits for the kernel's verdict.
+fn send(fd: i32, move m: std.bytes.Bytes) needs { core.Sys } fails { std.os.Errno } {
+    m.put_u32_le(0, m.len().to_u32())
+    let _ = core.Sys.send(fd, m, 0)?
+    let answer: [u8; 4096] = [0; 4096]
+    let n = core.Sys.recv(fd, mut answer[0..4096], 0)?
+    // NLMSG_ERROR carries a negative errno after the 16-byte header, 0 for success.
+    if n < 20 { fail std.os.Errno { code: std.os.EIO } }
+    let code: u32 = 0
+    for i in 0..4 { code |= answer[16 + i].to_u32() << (i * 8).to_u32() }
+    if code != 0 { fail std.os.Errno { code: 0 - code.to_i32() } }
+}
+
+/// Index of an interface in this process's network namespace, or 0.
+fn index_of(name: str) -> u32 needs { core.Sys } {
+    let req = core.IfReq { name: [0; 16], flags: 0, rest: [0; 22] }
+    for i in 0..name.len() { req.name[i] = name.byte(i) }
+    let fd = core.Sys.socket(2, 0x80002, 0) ?? return 0
+    defer core.close(fd)
+    // SIOCGIFINDEX puts an int where the flags are.
+    if (try core.Sys.ioctl_ifreq(fd, 0x8933, mut req)) is .Err(_) { return 0 }
+    (req.flags.to_u32() & 0xFFFF) | (req.rest[0].to_u32() << 16) | (req.rest[1].to_u32() << 24)
+}
+
+fn join_network(pid: i32) needs { core.Sys } fails { core.Failed } {
+    let fd = core.open_path("/proc/$pid/ns/net", 0)?
+    defer core.close(fd)
+    let _ = core.ok(try core.Sys.setns(fd, 0x40000000), "join a network namespace")?
+}

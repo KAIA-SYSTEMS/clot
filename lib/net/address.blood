@@ -1,0 +1,98 @@
+/// IPv4 addresses and networks as numbers, and who has which address.
+namespace net
+
+@derive(Copy, std.Eq) struct Subnet { base: u32, prefix: u64 }
+
+fn parse_ip(text: str) -> Option<u32> {
+    let out: u32 = 0
+    let count: u64 = 0
+    for part in text.split(".") {
+        let n = std.text.parse_u64(part) ?? return .None
+        if n > 255 { return .None }
+        out = (out << 8) | n.to_u32()
+        count += 1
+        if count > 4 { return .None }
+    }
+    if count == 4 { .Some(out) } else { .None }
+}
+
+fn show_ip(ip: u32) -> str { "${ip >> 24}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}" }
+
+fn mask(prefix: u64) -> u32 { if prefix == 0 { 0 } else { 0xFFFFFFFFu32 << (32 - prefix).to_u32() } }
+
+fn parse_subnet(text: str) -> Option<Subnet> {
+    let parts = text.split_once("/") ?? return .None
+    let ip = parse_ip(parts.before)?
+    let prefix = std.text.parse_u64(parts.after) ?? return .None
+    if prefix < 8 || prefix > 30 { return .None }
+    .Some(Subnet { base: ip & mask(prefix), prefix })
+}
+
+fn overlap(a: Subnet, b: Subnet) -> bool {
+    let m = mask(std.num.min(a.prefix, b.prefix))
+    a.base & m == b.base & m
+}
+
+/// Networks the host itself has a route to, from /proc/net/route: hexadecimal, last byte first.
+fn host_routes() -> Vec<Subnet> needs { std.sys.Fs } {
+    let out: Vec<Subnet> = []
+    for line in (std.sys.Fs.read_text("/proc/net/route") ?? "").lines() {
+        let f: Vec<str> = [x.clone() for x in line.split("\t")]
+        if f.len() < 8 { continue }
+        let base = swapped(f[1]) ?? continue
+        let m = swapped(f[7]) ?? continue
+        // The default route covers everything and says nothing.
+        if m != 0 { out.push(Subnet { base, prefix: ones(m) }) }
+    }
+    out
+}
+
+priv fn ones(m: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0u32..32 { if (m >> i) & 1 == 1 { n += 1 } }
+    n
+}
+
+priv fn swapped(hex: str) -> Option<u32> {
+    let n: u32 = 0
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        n = (n << 4) | digit.to_u32()
+    }
+    .Some((n >> 24) | ((n >> 8) & 0xFF00) | ((n << 8) & 0xFF0000) | (n << 24))
+}
+
+fn leases(p: core.Paths, network: str) -> str { "${p.run}/net/$network" }
+
+/// Takes an address for a container: `asked`, or the lowest free one after the gateway. The caller holds the network's lock.
+fn lease(p: core.Paths, n: core.Network, id: str, asked: str) -> u32 needs { core.Host } fails { core.Failed } {
+    // From before a crash. Its name would lead to both addresses.
+    for e in (std.sys.Fs.list(leases(p, n.name)) ?? []) {
+        let old = "${leases(p, n.name)}/${e.name}"
+        if (std.sys.Fs.read_text(old) ?? "") == id { let _ = try std.sys.Fs.remove(old) }
+    }
+    let s = parse_subnet(n.subnet) ?? fail core.Failed { why: "network ${n.name} has a bad subnet: ${n.subnet}", code: 125 }
+    let gateway = parse_ip(n.gateway) ?? 0
+    if asked != "" {
+        let ip = parse_ip(asked) ?? fail core.Failed { why: "invalid IPv4 address: $asked", code: 125 }
+        if ip & mask(s.prefix) != s.base { fail core.Failed { why: "no configured subnet contains IP address $asked", code: 125 } }
+        if ip == gateway || !claim(p, n.name, ip, id) { fail core.Failed { why: "Address already in use", code: 125 } }
+        return ip
+    }
+    let last = s.base | ~mask(s.prefix)
+    let ip = s.base + 1
+    while ip < last {
+        if ip != gateway && claim(p, n.name, ip, id) { return ip }
+        ip += 1
+    }
+    fail core.Failed { why: "no available IPv4 addresses on this network's address pools: ${n.name}", code: 125 }
+}
+
+/// True if the address is now this container's. One whose container is gone is free.
+priv fn claim(p: core.Paths, network: str, ip: u32, id: str) -> bool needs { core.Host } {
+    let path = "${leases(p, network)}/${show_ip(ip)}"
+    let owner = std.sys.Fs.read_text(path) ?? ""
+    if owner != "" && owner != id && core.alive(p, owner) { return false }
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str(id))) is .Ok(_)
+}

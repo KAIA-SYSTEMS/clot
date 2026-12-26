@@ -1,0 +1,158 @@
+/// Finds, fills in, merges and checks Compose files.
+namespace compose
+
+priv const USUAL: str = "compose.yaml compose.yml docker-compose.yml docker-compose.yaml"
+
+pub fn load(from: Source) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { core.Failed } {
+    let here = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let vars = Vars {}
+    let env_files = if from.env_files.len() > 0 { from.env_files.clone() } else { split_list(std.sys.Env.var("COMPOSE_ENV_FILES") ?? "", ",") }
+    for file in env_files {
+        let path = engine.absolute(file, here)
+        let _ = vars.read_env(std.sys.Fs.read_text(path) ?? fail core.Failed { why: "couldn't find env file: $path" })?
+    }
+    // A .env may say which files to read (COMPOSE_FILE), so the one that is known without them comes first.
+    let start = folder_of(from, from.files, here)
+    if env_files.len() == 0 { let _ = vars.read_env(std.sys.Fs.read_text("$start/.env") ?? "")? }
+    let files = find_files(from, vars, here)?
+    let dir = folder_of(from, files, here)
+    if env_files.len() == 0 && dir != start {
+        let first = vars.file.clone()
+        let _ = vars.read_env(std.sys.Fs.read_text("$dir/.env") ?? "")?
+        for (name, value) in first.entries() { vars.file.insert(name.clone(), value.clone()) }
+    }
+
+    let whole = empty_table()
+    for file in files {
+        let text = if file == "-" { read_stdin() } else { std.sys.Fs.read_text(file) ?? fail core.Failed { why: "open $file: no such file or directory" } }
+        let one = vars.fill(read_yaml(text, file)?, "")?
+        whole = merge(whole, tidy(one, file)?, "")
+    }
+    let name = project_name(from, vars, whole, dir)?
+    let profiles = from.profiles.clone()
+    if profiles.len() == 0 { profiles = split_list(vars.get("COMPOSE_PROFILES") ?? "", ",") }
+    build_project(name, dir, files, profiles, mut vars, whole, from.needs_env)?
+}
+
+/// The project's folder: the one asked for, or that of the first file.
+priv fn folder_of(from: Source, files: Vec<str>, here: str) -> str needs { std.sys.Env } {
+    if from.dir != "" { return engine.absolute(from.dir, here) }
+    if files.len() == 0 || files[0] == "-" { return here.clone() }
+    std.path.parent(engine.absolute(files[0], here)) ?? "/"
+}
+
+priv fn split_list(text: str, by: str) -> Vec<str> { [p.trim().clone() for p in text.split(by) if p.trim() != ""] }
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(16777216) ?? return ""
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Absolute paths. Without -f, the first usual name in this folder or one above it, and its override file.
+priv fn find_files(from: Source, vars: Vars, here: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let given = if from.files.len() > 0 { from.files.clone() } else { split_list(vars.get("COMPOSE_FILE") ?? "", ":") }
+    if given.len() > 0 { return [if f == "-" { f.clone() } else { engine.absolute(f, here) } for f in given] }
+    let dir = if from.dir == "" { here.clone() } else { engine.absolute(from.dir, here) }
+    loop {
+        for name in USUAL.split(" ") {
+            if !(std.sys.Fs.exists("$dir/$name") ?? false) { continue }
+            let out: Vec<str> = ["$dir/$name"]
+            let dot = name.rfind(".") ?? 0
+            for end in [".override.yml", ".override.yaml"] { if std.sys.Fs.exists("$dir/${name[0..dot]}$end") ?? false { out.push("$dir/${name[0..dot]}$end") } }
+            return out
+        }
+        if dir == "/" { fail core.Failed { why: "no configuration file provided: not found" } }
+        dir = std.path.parent(dir) ?? "/"
+    }
+}
+
+/// -p, COMPOSE_PROJECT_NAME, the file's `name`, or the folder's name in the letters Docker allows.
+priv fn project_name(from: Source, vars: Vars, whole: Node, dir: str) -> str needs { std.sys.Env } fails { core.Failed } {
+    let own = vars.get("COMPOSE_PROJECT_NAME") ?? ""
+    let given = if from.name != "" { from.name.clone() } else if own != "" { own } else { whole.text_of("name") }
+    if given != "" {
+        if given != plain_name(given) { fail core.Failed { why: "invalid project name \"$given\": must consist only of lowercase alphanumeric characters, hyphens, and underscores as well as start with a letter or number" } }
+        return given
+    }
+    let name = plain_name(dir[(dir.rfind("/") ?? 0) + 1..dir.len()])
+    if name == "" { fail core.Failed { why: "project name must not be empty" } }
+    name
+}
+
+pub fn plain_name(text: str) -> str {
+    let out = ""
+    let low = text.lower()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if std.text.is_ascii_alnum(b) || (out != "" && (b == '-' || b == '_')) { out.push_byte(b) }
+    }
+    out
+}
+
+/// One shape for what can be written in two, so that files can be merged.
+priv fn tidy(whole: Node, file: str) -> Node fails { core.Failed } {
+    if whole is .Nothing { fail core.Failed { why: "empty compose file" } }
+    let out = whole.clone()
+    for (name, _) in whole.entries() {
+        if name == "include" { fail core.Failed { why: "$file: include isn't supported by clot" } }
+        if !"name version services networks volumes secrets configs".split(" ").contains(name) && !name.starts_with("x-") {
+            fail core.Failed { why: "validating $file: additional properties '$name' not allowed" }
+        }
+    }
+    let services = empty_table()
+    for (name, given) in (whole.get("services") ?? Node.Nothing).entries() {
+        let s = given.clone()
+        for key in ["environment", "labels", "annotations", "sysctls", "extra_hosts"] { if s.get(key) is .Some(v) { s.set(key, as_table(v, if key == "extra_hosts" { ["=", ":"] } else { ["="] })) } }
+        for key in ["depends_on", "networks"] { if s.get(key) is .Some(v) { s.set(key, as_table(v, [])) } }
+        for key in ["env_file", "dns", "tmpfs", "ports", "volumes", "expose", "profiles"] { if s.get(key) is .Some(v) { s.set(key, .List { items: v.items() }) } }
+        if s.get("build") is .Some(b) {
+            let build = b.clone()
+            if b is .Text { .. } { build = empty_table(); build.set("context", b) }
+            for key in ["args", "labels"] { if build.get(key) is .Some(v) { build.set(key, as_table(v, ["="])) } }
+            s.set("build", build)
+        }
+        services.set(name, s)
+    }
+    out.set("services", services)
+    out
+}
+
+/// `- KEY=value` and `KEY: value` are the same. A list item without a value has none.
+priv fn as_table(n: Node, by: Vec<str>) -> Node {
+    if !(n is .List { .. }) { return n.clone() }
+    let out = empty_table()
+    for i in n.items() {
+        let text = i.text()
+        let cut = text.len()
+        for sign in by { if cut == text.len() { cut = text.find(sign) ?? text.len() } }
+        out.set(text[0..cut].clone(), if cut < text.len() { text_node(text[cut + 1..text.len()].clone()) } else { .Nothing })
+    }
+    out
+}
+
+/// Tables are merged and lists joined; anything else is replaced, and so are commands.
+priv fn merge(under: Node, over: Node, key: str) -> Node {
+    if under is .Table { .. } && over is .Table { .. } {
+        let out = under.clone()
+        for (name, value) in over.entries() { out.set(name, if under.get(name) is .Some(old) { merge(old, value, name) } else { value }) }
+        return out
+    }
+    let joined = under is .List { .. } && over is .List { .. } && key != "command" && key != "entrypoint" && key != "test"
+    if !joined { return over.clone() }
+    // The same volume target or port again changes it instead of adding one.
+    let taken: Vec<str> = [spot(i, key) for i in over.items()]
+    let items: Vec<Node> = [i.clone() for i in under.items() if !taken.contains(spot(i, key))]
+    for i in over.items() { items.push(i.clone()) }
+    .List { items }
+}
+
+priv fn spot(item: Node, key: str) -> str {
+    if key == "volumes" {
+        if item is .Table { .. } { return item.text_of("target") }
+        let parts = item.text().split(":")
+        return parts.get(1) ?? parts[0].clone()
+    }
+    // "127.0.0.1:80:80" is the same as its long form.
+    if key == "ports" { if (try engine.parse_ports(port_text(item))) is .Ok(ports) { return std.json.encode(ports) } }
+    item.to_yaml(0)
+}

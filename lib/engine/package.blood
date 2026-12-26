@@ -1,0 +1,14 @@
+/// The verbs people know (create, start, stop, rm, cp, volumes), shared by the CLI, Compose and the API.
+Package {
+    name: "engine"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "core", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "sandbox", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "net", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "monitor", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "images", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+    ]
+}

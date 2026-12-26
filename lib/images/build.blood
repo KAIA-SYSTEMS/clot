@@ -1,0 +1,411 @@
+/// Builds images from Dockerfiles. Each stage is built by a process of its own, at the same time as the others; one that needs
+/// another waits for the file in which that one leaves its result.
+namespace images
+
+pub struct BuildOptions {
+    /// A folder, or "-" for a Dockerfile on standard input and no files.
+    context: str
+    /// "" finds Dockerfile; "-" reads it from stdin.
+    file: str = ""
+    tags: Vec<str> = []
+    args: Map<str, str> = Map.new()
+    labels: Map<str, str> = Map.new()
+    target: str = ""
+    no_cache: bool = false
+    /// Stages that are built without the cache.
+    fresh_stages: Vec<str> = []
+    /// A folder for the files of the last stage, instead of an image; "" makes an image.
+    dest: str = ""
+    pull: bool = false
+    quiet: bool = false
+    /// What each secret says, by its id.
+    secrets: Map<str, str> = Map.new()
+}
+
+/// One `FROM` and what follows it. `needs` are the stages before it that it uses.
+struct Part { name: str, base: str, steps: Vec<bpack.Step> = [], needs: Vec<u64> = [] }
+
+/// How far a stage has come: `image` has the settings and layers so far, and `args` the build arguments declared so far.
+@derive(std.Json) struct Stage { image: Image, shell: Vec<str> = ["/bin/sh", "-c"], args: Map<str, str> = Map.new(), own_cmd: bool = false }
+
+/// What every step of a build can use. `dir` holds the results of its stages and `private` its secrets, in memory.
+/// `caught` reads Ctrl-C and the like once there is something to clean up after.
+struct Builder { p: core.Paths, o: BuildOptions, context: str, rules: Vec<bpack.Rule>, parts: Vec<Part>, global: Map<str, str>, dir: str, private: str, caught: i32 = -1 }
+
+/// Returns the image id, or "" if the files went to a folder. The caller has entered the sandbox.
+pub fn build(p: core.Paths, o: BuildOptions) -> str needs { Host } fails { core.Failed } {
+    let held = hold(p)?
+    defer core.close(held)
+    forget_steps(p, 14 * 86400)
+    let id = core.new_id()?
+    let b = Builder { p: p.clone(), o: o.clone(), context: "", rules: [], parts: [], global: Map.new(), dir: "${p.images()}/tmp/$id", private: "${p.run}/build-$id" }
+    core.make_dir("${b.dir}/none")?
+    clear_secrets(p)
+    let done = try b.go()
+    let _ = try std.sys.Fs.remove_tree(b.dir)
+    let _ = try std.sys.Fs.remove_tree(b.private)
+    if b.caught >= 0 {
+        core.close(b.caught)
+        core.unblock_signals()
+    }
+    done?
+}
+
+/// Secrets of builds that were killed outright. A living one holds its folder.
+priv fn clear_secrets(p: core.Paths) needs { core.Host } {
+    for e in (std.sys.Fs.list(p.run) ?? []) {
+        if !e.name.starts_with("build-") { continue }
+        let fd = core.open_path("${p.run}/${e.name}", core.O_DIRECTORY) ?? continue
+        // LOCK_EX | LOCK_NB
+        if (try core.Sys.flock(fd, 6)) is .Ok(_) { let _ = try std.sys.Fs.remove_tree("${p.run}/${e.name}") }
+        core.close(fd)
+    }
+}
+
+priv fn Builder.write_secrets(mut b: Builder) needs { core.Host } fails { core.Failed } {
+    b.caught = core.signals([1i32, 2, 15])?
+    if b.o.secrets.len() == 0 { return }
+    loop {
+        core.make_dir(b.private)?
+        // Held until this process ends.
+        let fd = core.open_path(b.private, core.O_DIRECTORY)?
+        let _ = core.ok(try core.Sys.flock(fd, 2), "lock ${b.private}")?
+        // `clear_secrets` of another build may have come between the two.
+        if core.is_dir(b.private) { break }
+        core.close(fd)
+    }
+    for (name, value) in b.o.secrets.entries() { write_private("${b.private}/${oci.digest(name)}", value)? }
+}
+
+priv fn Builder.go(mut b: Builder) -> str needs { Host } fails { core.Failed } {
+    b.context = if b.o.context == "-" { "${b.dir}/none" } else { std.sys.Fs.resolve(b.o.context) ?? "" }
+    if b.context == "" || !core.is_dir(b.context) { fail core.Failed { why: "unable to prepare context: path \"${b.o.context}\" not found" } }
+    let text = b.read_file()?
+    let steps = bpack.instructions(text) ?? fail core.Failed { why: "the Dockerfile has a mistake" }
+    b.divide(steps)?
+    let last = b.wanted()?
+    b.write_secrets()?
+    b.run_parts(last)?
+    let s = b.result(last)?
+    if b.o.dest == "" { return b.name_it(s)? }
+    b.export(s.image.root)?
+    ""
+}
+
+/// Readable by the container's users, like Docker's; the folder around it isn't.
+priv fn write_private(path: str, text: str) needs { core.Host } fails { core.Failed } {
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(_) { fail core.Failed { why: "cannot write $path" } }
+    provide { std.mem.Arena } { let _ = core.ok(try core.Sys.chmod(core.cstr(path)?, 0o444), "chmod")? }
+}
+
+/// The Dockerfile's text. Also finds the ignore file that goes with it.
+priv fn Builder.read_file(mut b: Builder) -> str needs { Host } fails { core.Failed } {
+    if b.o.context == "-" || b.o.file == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(16777216) ?? fail core.Failed { why: "cannot read the Dockerfile from standard input" }
+        b.read_rules("${b.context}/.dockerignore")?
+        return std.text.from_utf8_lossy(bytes)
+    }
+    let file = if b.o.file == "" { "${b.context}/Dockerfile" } else { b.o.file.clone() }
+    let text = std.sys.Fs.read_text(file) ?? fail core.Failed { why: "failed to read dockerfile: open ${if b.o.file == "" { "Dockerfile" } else { file }}: no such file or directory" }
+    let own = "$file.dockerignore"
+    b.read_rules(if std.sys.Fs.exists(own) ?? false { own } else { "${b.context}/.dockerignore" })?
+    text
+}
+
+priv fn Builder.read_rules(mut b: Builder, path: str) needs { std.sys.Fs } fails { core.Failed } {
+    let text = std.sys.Fs.read_text(path) ?? return
+    b.rules = try { bpack.parse_rules(text, path)? } catch { e => fail core.Failed { why: e.why.clone() } }
+}
+
+/// What BuildKit offers to `ARG` without being told.
+priv fn platform_args() -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for side in ["TARGET", "BUILD"] {
+        out.insert("${side}PLATFORM", "linux/${architecture()}")
+        out.insert("${side}OS", "linux")
+        out.insert("${side}ARCH", architecture())
+    }
+    out
+}
+
+/// Cuts the Dockerfile into stages. `ARG`s before the first `FROM` are for `FROM` lines, and for stages that ask by name.
+priv fn Builder.divide(mut b: Builder, steps: Vec<bpack.Step>) fails { core.Failed } {
+    let known = platform_args()
+    for s in steps {
+        if s.op == "from" {
+            for (name, value) in b.global.entries() { known.insert(name.clone(), value.clone()) }
+            b.parts.push(b.part(s, known)?)
+        } else if b.parts.len() > 0 {
+            let last = b.parts.len() - 1
+            for name in sources_of(s) {
+                if b.index(name, last) is .Some(i) { b.parts[last].needs.push(i) } else if name == b.parts[last].name { fail core.Failed { why: "circular dependency detected on stage: $name" } }
+            }
+            b.parts[last].steps.push(s.clone())
+        } else if s.op == "arg" {
+            for word in read_words(s.body, b.global)? {
+                let equals = word.find("=") ?? word.len()
+                let name = word[0..equals].clone()
+                if b.o.args.lookup(name) is .Some(given) { b.global.insert(name, given) } else if equals < word.len() { b.global.insert(name, word[equals + 1..word.len()].clone()) }
+            }
+        } else {
+            fail core.Failed { why: "dockerfile parse error on line ${s.line}: no build stage in current context" }
+        }
+    }
+    if b.parts.len() == 0 { fail core.Failed { why: "file with no instructions" } }
+}
+
+/// `FROM [--platform=x] base [AS name]`.
+priv fn Builder.part(b: Builder, s: bpack.Step, known: Map<str, str>) -> Part fails { core.Failed } {
+    let f = read_step_flags(s.body)
+    for (name, value) in f.flags {
+        let wanted = std.text.join(read_words(value, known)?, "")
+        if name != "platform" || wanted != "linux/${architecture()}" { fail core.Failed { why: "FROM --$name=$wanted isn't supported: this machine runs linux/${architecture()}" } }
+    }
+    let words = read_words(f.rest, known)?
+    if words.len() != 1 && !(words.len() == 3 && words[1].lower() == "as") { fail core.Failed { why: "dockerfile parse error on line ${s.line}: FROM requires either one or three arguments" } }
+    if words[0] == "" { fail core.Failed { why: "base name (${f.rest}) should not be blank" } }
+    let part = Part { name: if words.len() == 3 { words[2].lower() } else { "" }, base: words[0].clone() }
+    if b.index(part.base, b.parts.len()) is .Some(i) { part.needs.push(i) }
+    part
+}
+
+/// The `--from`s of a step.
+priv fn sources_of(s: bpack.Step) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.op == "copy" { for (name, value) in read_step_flags(s.body).flags { if name == "from" { out.push(value.clone()) } } }
+    out
+}
+
+/// The latest stage of that name, or number, among the first `before`.
+fn Builder.index(b: Builder, name: str, before: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..before { if b.parts[i].name == name.lower() && name != "" { out = .Some(i) } }
+    if out is .Some(_) { return out }
+    let n = std.text.parse_u64(name) ?? return .None
+    if n < before { .Some(n) } else { .None }
+}
+
+priv fn Builder.wanted(b: Builder) -> u64 fails { core.Failed } {
+    if b.o.target == "" { return b.parts.len() - 1 }
+    b.index(b.o.target, b.parts.len()) ?? fail core.Failed { why: "target stage \"${b.o.target}\" could not be found" }
+}
+
+/// Builds the stage `last` and all it needs.
+priv fn Builder.run_parts(b: Builder, last: u64) needs { Host } fails { core.Failed } {
+    let needed: Vec<u64> = [last]
+    let at: u64 = 0
+    while at < needed.len() {
+        for n in b.parts[needed[at]].needs { if !needed.contains(n) { needed.push(n) } }
+        at += 1
+    }
+    let sides: Vec<core.Side> = []
+    for n in needed {
+        let side = core.split()?
+        if side.pid == 0 {
+            // PR_SET_PDEATHSIG, SIGKILL
+            let _ = try core.Sys.prctl(1, 9, 0, 0, 0)
+            side.finish(try b.run_part(n))
+        }
+        sides.push(side)
+    }
+    let failed: Option<core.Failed> = .None
+    let left = sides.clone()
+    while left.len() > 0 && failed is .None {
+        let fds = [core.watch(s.fd, core.POLLIN) for s in left]
+        fds.push(core.watch(b.caught, core.POLLIN))
+        core.wait_any(mut fds, -1)
+        // Taken, or it would end this process before it has cleaned up.
+        if core.next_signal(b.caught) != 0 { failed = .Some(core.Failed { why: "canceled", code: 130 }); break }
+        let still: Vec<core.Side> = []
+        for i in 0..left.len() {
+            if fds[i].revents == 0 { still.push(left[i].clone()); continue }
+            if (try left[i].result()) is .Err(e) { failed = .Some(e.clone()) }
+        }
+        left = still
+    }
+    // Their containers end with them.
+    for s in left { let _ = try core.Sys.kill(s.pid, 9); let _ = try s.result() }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+/// What the stage `n` has left, once it's done. If it fails, this process is ended from outside.
+fn Builder.result(b: Builder, n: u64) -> Stage needs { core.Host } fails { core.Failed } {
+    let file = "${b.dir}/$n.json"
+    while !(std.sys.Fs.exists(file) ?? false) { core.sleep_ms(5) }
+    std.json.decode<Stage>(std.sys.Fs.read_text(file) ?? "") ?? fail core.Failed { why: "a stage left no result" }
+}
+
+priv fn Builder.run_part(given: Builder, n: u64) needs { Host } fails { core.Failed } {
+    let b = given.clone()
+    if b.o.fresh_stages.contains("$n") || b.o.fresh_stages.contains(b.parts[n].name) { b.o.no_cache = true }
+    let s = b.start_of(n)?
+    let before = s.image.layers.len()
+    let steps = b.parts[n].steps
+    let done = try {
+        for i in 0..steps.len() {
+            let label = "[${if b.parts[n].name == "" { "stage-$n" } else { b.parts[n].name }} ${i + 1}/${steps.len()}]"
+            b.apply(mut s, steps[i], label, n)?
+        }
+    }
+    // Also when a later step failed: what was made can be used by the next build.
+    flush_later(b.p, [layer_dir(b.p, l) for l in s.image.layers.slice(before, s.image.layers.len())])
+    done?
+    if (try std.sys.Fs.write_atomic("${b.dir}/$n.json", std.bytes.of_str(std.json.encode(s)))) is .Err(_) { fail core.Failed { why: "cannot write in ${b.dir}" } }
+}
+
+/// Another stage, an image, or nothing at all.
+priv fn Builder.start_of(b: Builder, n: u64) -> Stage needs { Host } fails { core.Failed } {
+    let base = b.parts[n].base
+    if b.index(base, n) is .Some(i) { let s = b.result(i)?; s.own_cmd = false; return s }
+    if base == "scratch" { return Stage { image: Image { id: "", root: root_of([]), architecture: architecture() } } }
+    let image = get(b.p, base, if b.o.pull { .Always } else { .Missing }, true)?
+    let shell = shell_of(std.sys.Fs.read_text(blob_file(b.p, image.id)) ?? "")
+    if shell.len() == 0 { Stage { image } } else { Stage { image, shell } }
+}
+
+/// One line of progress, whole, so that stages don't write into each other's.
+fn Builder.tell(b: Builder, line: str) needs { core.Sys } {
+    if !b.o.quiet { let _ = try core.write_all(2, std.bytes.of_str("$line\n")) }
+}
+
+/// What `$X` stands for in the Dockerfile here.
+fn Stage.vars(s: Stage) -> Map<str, str> {
+    let out = s.args.clone()
+    for e in s.image.env { let equals = e.find("=") ?? continue; out.insert(e[0..equals].clone(), e[equals + 1..e.len()].clone()) }
+    out
+}
+
+fn Stage.add_layer(mut s: Stage, made: Made) {
+    s.image.layers.push(made.layer.clone())
+    s.image.root = root_of(s.image.layers)
+    s.image.created = made.created.clone()
+}
+
+priv fn Builder.apply(b: Builder, mut s: Stage, step: bpack.Step, label: str, n: u64) needs { Host } fails { core.Failed } {
+    b.tell("$label ${step.op.upper()} ${step.body}")
+    match step.op {
+        "run" => b.run_step(mut s, step, label)?,
+        "copy" | "add" => b.copy_step(mut s, step, label, n)?,
+        "arg" => {
+            for word in read_words(step.body, s.vars())? {
+                let equals = word.find("=") ?? word.len()
+                let name = word[0..equals].clone()
+                let usual: Option<str> = if equals < word.len() { .Some(word[equals + 1..word.len()].clone()) } else { b.global.lookup(name) }
+                let value = b.o.args.get(name) ?? usual ?? platform_args().get(name) ?? continue
+                s.args.insert(name, value)
+            }
+        },
+        "cmd" => { s.image.cmd = s.command(step.body); s.own_cmd = true },
+        "entrypoint" => {
+            s.image.entrypoint = s.command(step.body)
+            // The base's CMD was for the base's ENTRYPOINT.
+            if !s.own_cmd { s.image.cmd = [] }
+        },
+        "shell" => s.shell = json_words(step.body) ?? fail core.Failed { why: "SHELL requires the arguments to be in JSON form" },
+        "healthcheck" => s.image.health = .Some(read_health(step.body)?),
+        "maintainer" => (),
+        "workdir" => { s.set(step)?; b.make_workdir(mut s)? },
+        _ => s.set(step)?,
+    }
+}
+
+/// Words as they are, or a line for the shell.
+fn Stage.command(s: Stage, text: str) -> Vec<str> {
+    if json_words(text) is .Some(words) { return words.clone() }
+    let out = s.shell.clone()
+    out.push(text.clone())
+    out
+}
+
+priv fn Stage.set(mut s: Stage, step: bpack.Step) fails { core.Failed } {
+    let words = read_words(step.body, s.vars())?
+    if words.len() == 0 { fail core.Failed { why: "dockerfile parse error on line ${step.line}: ${step.op.upper()} requires at least one argument" } }
+    match step.op {
+        "env" | "label" => for (name, value) in pairs_of(step.body.trim(), words, s.vars())? {
+            if step.op == "label" { s.image.labels.insert(name.clone(), value.clone()); continue }
+            let env: Vec<str> = [e.clone() for e in s.image.env if !e.starts_with("$name=")]
+            env.push("$name=$value")
+            s.image.env = env
+        },
+        "user" => s.image.user = words[0].clone(),
+        "stopsignal" => s.image.stop_signal = words[0].clone(),
+        "workdir" => s.image.cwd = std.path.normalize(if words[0].starts_with("/") { words[0].clone() } else { "${s.cwd()}/${words[0]}" }),
+        "volume" => for v in json_words(step.body) ?? words { if !s.image.volumes.contains(v) { s.image.volumes.push(v.clone()) } },
+        _ => for w in words {
+            let port = if w.contains("/") { w.clone() } else { "$w/tcp" }
+            if !s.image.exposed.contains(port) { s.image.exposed.push(port) }
+        },
+    }
+}
+
+fn Stage.cwd(s: Stage) -> str { if s.image.cwd == "" { "/" } else { s.image.cwd.clone() } }
+
+/// `a=b c=d`, or the old way: `a the rest`, where the spaces in `rest` count.
+priv fn pairs_of(text: str, words: Vec<str>, vars: Map<str, str>) -> Vec<(str, str)> fails { core.Failed } {
+    if !words[0].contains("=") {
+        let name = text.split_whitespace()[0].clone()
+        return [(words[0].clone(), std.text.join(read_words(text[name.len()..text.len()].trim(), vars, true)?, ""))]
+    }
+    let out: Vec<(str, str)> = []
+    for w in words { let equals = w.find("=") ?? w.len(); out.push((w[0..equals].clone(), if equals < w.len() { w[equals + 1..w.len()].clone() } else { "" })) }
+    out
+}
+
+priv fn read_health(text: str) -> core.Healthcheck fails { core.Failed } {
+    if text.trim().lower() == "none" { return core.Healthcheck { probe: ["NONE"] } }
+    let f = read_step_flags(text)
+    let h = core.Healthcheck { probe: [] }
+    for (name, value) in f.flags {
+        match name {
+            "interval" => h.interval = core.parse_duration(value)?,
+            "timeout" => h.timeout = core.parse_duration(value)?,
+            "start-period" => h.start_period = core.parse_duration(value)?,
+            "start-interval" => h.start_interval = core.parse_duration(value)?,
+            "retries" => h.retries = std.text.parse_u64(value) ?? fail core.Failed { why: "HEALTHCHECK --retries=$value isn't a number" },
+            _ => fail core.Failed { why: "unknown flag: $name" },
+        }
+    }
+    if f.rest.len() < 4 || !f.rest.upper().starts_with("CMD") { fail core.Failed { why: "unknown type in HEALTHCHECK (try CMD): ${f.rest}" } }
+    let command = f.rest[3..f.rest.len()].trim().clone()
+    let words = json_words(command) ?? ["CMD-SHELL", command.clone()]
+    if words.len() == 0 { fail core.Failed { why: "HEALTHCHECK CMD needs a command" } }
+    if words[0] != "CMD-SHELL" { h.probe.push("CMD") }
+    h.probe.append_move(words)
+    h
+}
+
+/// Files the image under its names. One that comes out the same as before keeps its id: its time is that of the first one.
+priv fn Builder.name_it(b: Builder, s: Stage) -> str needs { Host } fails { core.Failed } {
+    let i = s.image.clone()
+    for (name, value) in b.o.labels.entries() { i.labels.insert(name.clone(), value.clone()) }
+    i.created = ""
+    let note = "${b.p.images()}/cache/image-${oci.digest(write_config(i, s.shell))}"
+    i.created = std.sys.Fs.read_text(note) ?? std.time.format_rfc3339(std.sys.Clock.wall())
+    let _ = try std.sys.Fs.write_atomic(note, std.bytes.of_str(i.created))
+
+    let raw = write_config(i, s.shell)
+    let done = read_config(raw)?
+    for l in done.layers { done.size += layer_size(b.p, l) }
+    let blob = keep(b.p, raw)?
+    let r = Record { image: done.clone(), manifest: "", blobs: [blob] }
+    let names: Vec<str> = []
+    for t in b.o.tags { names.push(read_name(t)?.full.clone()) }
+    if names.len() == 0 && names_of(b.p, done.id).len() == 0 { names.push(done.id.clone()) }
+    for n in names { save(b.p, n, r.clone())?; if n != done.id { b.tell("naming to $n") } }
+    done.id.clone()
+}
+
+/// Copies a stage's files out, for `--output type=local`.
+priv fn Builder.export(b: Builder, root: str) needs { Host } fails { core.Failed } {
+    core.make_dir(b.o.dest)?
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try export_files(b.p, root, b.o.dest)) }
+    side.result()?
+}
+
+priv fn export_files(p: core.Paths, root: str, dest: str) needs { Host } fails { core.Failed } {
+    let to = core.open_path(dest, core.O_DIRECTORY)?
+    let desk = Desk.new(p, root)?
+    defer desk.clear(p)
+    core.copy_contents(sandbox.open_root(p, desk.c, false)?, to, core.CopyRules {})?
+}

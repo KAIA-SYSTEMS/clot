@@ -1,0 +1,137 @@
+/// The engine's part of the cgroup tree: one scope from systemd, with `holder`, `monitors` and one folder per container.
+namespace sandbox
+
+priv fn cgroup_of(pid: i32) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/cgroup") ?? return ""
+    for line in text.split("\n") {
+        if line.starts_with("0::") { return "/sys/fs/cgroup${line[3..line.len()]}" }
+    }
+    ""
+}
+
+/// Asks the user's systemd to put `pid` in a scope of its own, so that nothing which closes the terminal ends it.
+/// False without systemd; the engine then works without limits and `pause`.
+/// `slice` is one of theirs, or empty for the usual place.
+priv fn make_scope(pid: i32, slice: str = "") -> bool needs { core.Host } fails { core.Failed } {
+    let unit = "clot-$pid.scope"
+    let asked = busctl(["StartTransientUnit", "ssa(sv)a(sa(sv))", unit.clone(), "fail", "5", "Slice", "s", if slice == "" { "app.slice" } else { slice.clone() }, "PIDs", "au", "1", "$pid", "Delegate", "b", "1",
+        "CollectMode", "s", "inactive-or-failed", "Description", "s", "clot containers", "0"])
+    if !asked { return false }
+    // systemd answers before it has moved the process.
+    for _ in 0..500 {
+        let scope = cgroup_of(pid)
+        if scope.ends_with(unit) { return divide(scope, pid) }
+        core.sleep_ms(2)
+    }
+    false
+}
+
+/// A cgroup that has children can't hold processes itself, so the holder moves one level down.
+priv fn divide(scope: str, holder: i32) -> bool needs { core.Host } {
+    if (try move_in(scope, holder)) is .Err(_) { return false }
+    for controller in ["cpu", "cpuset", "io", "memory", "pids"] {
+        let _ = try core.put("$scope/cgroup.subtree_control", "+$controller")
+    }
+    true
+}
+
+priv fn move_in(scope: str, holder: i32) needs { core.Host } fails { core.Failed } {
+    core.make_dir("$scope/holder")?
+    core.make_dir("$scope/monitors")?
+    core.put("$scope/holder/cgroup.procs", "$holder")?
+}
+
+priv fn busctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("busctl")
+    cmd.args = ["--user", "--quiet", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager"]
+    for a in args { cmd.args.push(a.clone()) }
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done is .Some(_)
+}
+
+/// The engine's scope, or "" when it runs without one.
+priv fn scope_of(holder: i32) -> str needs { std.sys.Fs } {
+    std.text.strip_suffix(cgroup_of(holder), "/holder") ?? ""
+}
+
+/// `fork`, with the child in the engine's cgroup instead of the terminal's or agent's, so closing those doesn't end it.
+/// For monitors and everything else that outlives the command. Returns 0 in the child.
+pub fn fork(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
+    let base = scope_of(holder(p)?)
+    if base == "" { return core.ok(try core.Sys.fork(), "fork")? }
+    // Starting there is nearly free; moving a running process there costs the kernel 10 ms.
+    let cgroup = open_cgroup("$base/monitors")?
+    defer core.close(cgroup)
+    if (try clone_into(0, cgroup)) is .Ok(child) { return child }
+    // A login over ssh is outside the user's own tree, where only systemd may move processes.
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child == 0 { ask_to_move(base) }
+    child
+}
+
+priv fn ask_to_move(scope: str) needs { core.Host } {
+    let me = core.Sys.getpid()
+    let unit = scope[(scope.rfind("/") ?? return) + 1..scope.len()]
+    let _ = busctl(["AttachProcessesToUnit", "ssau", unit.clone(), "/monitors", "1", "$me"])
+}
+
+/// The folder in /sys/fs/cgroup that holds a container's processes, or "" without systemd. The monitor writes
+/// `cgroup.freeze` there for `pause`, and `stats` and `top` read it.
+pub fn cgroup(p: core.Paths, id: str) -> str needs { core.Host } fails { core.Failed } {
+    // Without a holder nothing runs, and asking must not start one.
+    let base = scope_of(recorded(p))
+    if base == "" { return "" }
+    std.sys.Fs.read_text("${p.container(id)}/cgroup") ?? "$base/$id"
+}
+
+/// Creates the container's cgroup with its limits. A leftover one, from a monitor that was killed, is emptied first.
+priv fn make_cgroup(p: core.Paths, c: core.Container) -> str needs { core.Host } fails { core.Failed } {
+    let limited = c.memory > 0 || c.nano_cpus > 0 || c.pids_limit > 0
+    let path = cgroup(p, c.id)?
+    if path == "" {
+        if c.cgroup_parent != "" { fail core.Failed { why: "--cgroup-parent needs systemd's user session, which isn't running", code: 125 } }
+        if limited { fail core.Failed { why: "memory, CPU and process limits need systemd's user session, which isn't running", code: 125 } }
+        return ""
+    }
+    finish(p, c)?
+    if c.cgroup_parent != "" { path = enter_slice(p, c)? }
+    core.make_dir(path)?
+    if c.memory > 0 {
+        core.put("$path/memory.max", "${c.memory}")?
+        // Docker allows as much swap as memory when only --memory is given.
+        let _ = try core.put("$path/memory.swap.max", "${c.memory}")
+    }
+    if c.nano_cpus > 0 { core.put("$path/cpu.max", "${std.num.max(c.nano_cpus / 10000, 1000)} 100000")? }
+    if c.pids_limit > 0 { core.put("$path/pids.max", "${c.pids_limit}")? }
+    path
+}
+
+/// `--cgroup-parent`: only systemd puts things into its slices, so the container gets a scope there. That needs a process
+/// from the start and for as long as it's there, which is this one, the container's monitor.
+priv fn enter_slice(p: core.Paths, c: core.Container) -> str needs { core.Host } fails { core.Failed } {
+    let me = core.Sys.getpid()
+    let scope = scope_of(me)
+    if !scope.ends_with("/${c.cgroup_parent}/clot-$me.scope") {
+        if !make_scope(me, c.cgroup_parent)? { fail core.Failed { why: "systemd didn't make a place in ${c.cgroup_parent}", code: 125 } }
+        scope = scope_of(me)
+    }
+    let path = "$scope/${c.id}"
+    let file = "${p.container(c.id)}/cgroup"
+    if (try std.sys.Fs.write_atomic(file, std.bytes.of_str(path))) is .Err(_) { fail core.Failed { why: "cannot write $file", code: 125 } }
+    path
+}
+
+/// Clears up after a container's process 1 is gone: ends anything left and removes its cgroup.
+/// Returns true if the kernel killed something in it for lack of memory. Safe to call at any time.
+pub fn finish(p: core.Paths, c: core.Container) -> bool needs { core.Host } fails { core.Failed } {
+    let path = cgroup(p, c.id)?
+    if path == "" || !core.is_dir(path) { return false }
+    let events = std.sys.Fs.read_text("$path/memory.events") ?? ""
+    let oom = events.contains("oom_kill ") && !events.contains("oom_kill 0\n")
+    let _ = try core.put("$path/cgroup.kill", "1")
+    for _ in 0..1000 {
+        if core.remove_dir(path) { return oom }
+        core.sleep_ms(1)
+    }
+    fail core.Failed { why: "processes of container ${c.name} don't end", code: 125 }
+}

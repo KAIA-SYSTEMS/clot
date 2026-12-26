@@ -1,0 +1,382 @@
+/// `docker compose up`, `create`, `run`, `build` and `pull`: making what the files describe.
+namespace clot
+
+const CREATE_OPTIONS: str = "build force-recreate no-build no-recreate pull= quiet-pull remove-orphans scale= y,yes"
+const UP_OPTIONS: str = "always-recreate-deps attach= build d,detach force-recreate no-attach= no-build no-color no-deps no-log-prefix no-recreate no-start pull= quiet-build quiet-pull remove-orphans V,renew-anon-volumes scale= t,timeout= timestamps wait wait-timeout= y,yes"
+const COMPOSE_RUN_OPTIONS: str = "build cap-add= cap-drop= d,detach entrypoint= e,env= env-from-file= i,interactive l,label= name= T,no-tty no-deps p,publish= pull= q,quiet quiet-build quiet-pull remove-orphans rm P,service-ports use-aliases u,user= v,volume= w,workdir="
+
+fn compose_up(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = load_project(from)?
+    let services = scaled(project.chosen(g.words, !g.on("no-deps"))?, g.all("scale"))?
+    let limit = g.last("wait-timeout")
+    let seconds = if limit == "" { 0 } else { std.text.parse_u64(limit) ?? fail Usage { why: "invalid argument \"$limit\" for \"--wait-timeout\" flag" } }
+    sandbox.enter(p)?
+    make_all(p, project, services, g)?
+    if g.on("no-start") { return 0 }
+    let end = if seconds == 0 { 0 } else { std.sys.Clock.now() + seconds * 1000000000 }
+    let started = start_all(p, project, services, end)?
+    if g.on("wait") { wait_ready(p, project, services, end)? }
+    if g.on("detach") || g.on("wait") { return 0 }
+
+    let shown: Vec<Member> = [m.clone() for m in started if g.words.len() == 0 || g.words.contains(m.service)]
+    tell("Attaching to ${std.text.join([short_name(project, m.c) for m in shown], ", ")}")
+    let stopped = show_logs(p, project, shown, monitor.LogOptions { follow: true, since: 0, timestamps: g.on("timestamps") }, !g.on("no-log-prefix"), true)?
+    if !stopped { return 0 }
+    tell("Gracefully Stopping... press Ctrl+C again to force")
+    let layers = in_order(started)
+    for i in 0..layers.len() { change_all(p, layers[layers.len() - 1 - i], .Stop, g.last("timeout"))? }
+    130
+}
+
+fn compose_create(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = load_project(from)?
+    sandbox.enter(p)?
+    make_all(p, project, scaled(project.chosen(g.words, true)?, g.all("scale"))?, g)?
+    0
+}
+
+/// Images, networks, volumes and containers. Nothing is started.
+priv fn make_all(p: core.Paths, project: compose.Project, ready: Vec<compose.Service>, g: Given) needs { images.Host } fails { core.Failed, Usage } {
+    if ready.len() == 0 { fail core.Failed { why: "no service selected" } }
+    get_images(p, project, ready, g)?
+    make_resources(p, project, ready)?
+    drop_orphans(p, project, g.on("remove-orphans"))?
+
+    let force = g.on("force-recreate")
+    let keep = g.on("no-recreate")
+    // Stopping takes longest, so those that will be replaced stop together.
+    let old: Vec<Member> = []
+    for s in ready { for m in members(p, project, [s.name.clone()])? { if m.number > s.scale || (!keep && (force || is_stale(p, m.c, s)?)) { old.push(m.clone()) } } }
+    let layers = in_order([m.clone() for m in old if core.alive(p, m.c.id)])
+    for i in 0..layers.len() { change_all(p, layers[layers.len() - 1 - i], .Stop, g.last("timeout"))? }
+
+    let replaced: Vec<str> = [m.c.id.clone() for m in old]
+    for s in ready { make_service(p, project, s, replaced, keep, g.on("renew-anon-volumes"))? }
+}
+
+priv fn scaled(services: Vec<compose.Service>, wanted: Vec<str>) -> Vec<compose.Service> fails { Usage } {
+    let out = services.clone()
+    for text in wanted {
+        let parts = text.split("=")
+        for s in mut out {
+            if s.name == parts[0] { s.scale = std.text.parse_u64(parts.get(1) ?? "") ?? fail Usage { why: "invalid --scale option \"$text\". Should be SERVICE=NUM" } }
+        }
+    }
+    out
+}
+
+priv fn is_stale(p: core.Paths, c: core.Container, s: compose.Service) -> bool needs { images.Host } fails { core.Failed } {
+    label(c, "config-hash") != s.hash() || label(c, "image") != images.inspect(p, s.draft.image)?.id
+}
+
+priv fn policy(g: Given, s: compose.Service) -> images.Pull fails { core.Failed } {
+    let wanted = if g.has("pull") { g.last("pull") } else { s.pull_policy.clone() }
+    match wanted {
+        "" | "missing" | "if_not_present" | "build" => .Missing,
+        "always" => .Always,
+        "never" => .Never,
+        _ => fail core.Failed { why: "invalid --pull option \"$wanted\"" },
+    }
+}
+
+/// Builds what has to be built, and pulls the rest all at once.
+priv fn get_images(p: core.Paths, project: compose.Project, services: Vec<compose.Service>, g: Given) needs { images.Host } fails { core.Failed } {
+    let wanted: Vec<str> = []
+    let sides: Vec<core.Side> = []
+    for s in services {
+        let image = s.draft.image.clone()
+        let there = (try images.inspect(p, image)) is .Ok(_)
+        if s.build is .Some(b) {
+            if g.on("no-build") && !there { fail core.Failed { why: "service \"${s.name}\" needs to be built, but --no-build was given" } }
+            if !g.on("no-build") && (!there || g.on("build") || s.pull_policy == "build") { build_service(p, s, b)? }
+            continue
+        }
+        let pull = policy(g, s)?
+        if (there && !(pull is .Always)) || wanted.contains(image) { continue }
+        wanted.push(image.clone())
+        let side = core.split()?
+        if side.pid == 0 { side.finish(try { let _ = images.get(p, image, pull, true)? }) }
+        sides.push(side)
+    }
+    for name in wanted { tell(" Image $name Pulling") }
+    let failed: Option<core.Failed> = .None
+    for i in 0..sides.len() {
+        match try sides[i].result() { .Ok(_) => tell(" Image ${wanted[i]} Pulled"), .Err(e) => failed = .Some(e.clone()) }
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+
+priv fn build_service(p: core.Paths, s: compose.Service, b: images.BuildOptions) needs { images.Host } fails { core.Failed } {
+    let o = b.clone()
+    o.tags.push(s.draft.image.clone())
+    tell(" Image ${s.draft.image} Building")
+    let _ = images.build(p, o)?
+    tell(" Image ${s.draft.image} Built")
+}
+
+priv fn own_labels(project: compose.Project, kind: str, r: compose.Resource) -> Map<str, str> {
+    let out = r.labels.clone()
+    out.insert("$LABEL.project", project.name.clone())
+    out.insert("$LABEL.$kind", r.key.clone())
+    out.insert("$LABEL.version", COMPOSE_VERSION.clone())
+    out
+}
+
+/// The networks and volumes these services use.
+priv fn make_resources(p: core.Paths, project: compose.Project, services: Vec<compose.Service>) needs { images.Host } fails { core.Failed } {
+    for n in project.networks {
+        let used = services.any({ (s: compose.Service) -> bool => s.draft.networks.any({ (a: core.Attachment) -> bool => a.network == n.name }) })
+        if !used || (try net.find(p, n.name)) is .Ok(_) { continue }
+        if n.external { fail core.Failed { why: "network ${n.name} declared as external, but could not be found" } }
+        let _ = net.create(p, n.name, n.subnet, n.internal, own_labels(project, "network", n))?
+        tell(" Network ${n.name} Created")
+    }
+    for v in project.volumes {
+        let used = services.any({ (s: compose.Service) -> bool => s.draft.mounts.any({ (m: core.Mount) -> bool => m.kind is .Volume && m.source == v.name }) })
+        if !used || (std.sys.Fs.exists("${p.volume(v.name)}/volume.json") ?? false) { continue }
+        if v.external { fail core.Failed { why: "external volume \"${v.name}\" not found" } }
+        let _ = engine.volume_create(p, v.name, own_labels(project, "volume", v))?
+        tell(" Volume ${v.name} Created")
+    }
+}
+
+/// Containers of services that the files no longer have.
+priv fn drop_orphans(p: core.Paths, project: compose.Project, remove: bool) needs { images.Host } fails { core.Failed } {
+    let names: Vec<str> = [s.name.clone() for s in project.services]
+    let lost: Vec<Member> = [m.clone() for m in members(p, project, [])? if !names.contains(m.service)]
+    if lost.len() == 0 { return }
+    if remove { change_all(p, lost, .Stop)?; change_all(p, lost, .Remove)?; return }
+    tell("Found orphan containers ([${std.text.join([m.c.name.clone() for m in lost], " ")}]) for this project. If you removed or renamed this service in your compose file, you can run this command with the --remove-orphans flag to clean it up.")
+}
+
+/// Brings one service to the number of containers it should have, each as the files say.
+priv fn make_service(p: core.Paths, project: compose.Project, s: compose.Service, replaced: Vec<str>, keep: bool, renew: bool) needs { images.Host } fails { core.Failed } {
+    let there = members(p, project, [s.name.clone()])?
+    let extra: Vec<Member> = [m.clone() for m in there if m.number > s.scale]
+    if extra.len() > 0 { change_all(p, extra, .Remove)? }
+    let draft = resolved(p, project, s)?
+    for n in 1..s.scale + 1 {
+        let old: Option<core.Container> = .None
+        for m in there { if m.number == n { old = .Some(m.c.clone()) } }
+        let c = labelled(p, project, s, draft, n)?
+        match old {
+            .None => { let made = engine.create(p, c, .Never)?; tell(" Container ${made.name} Created") },
+            // Sharing the network of a container that was replaced means being replaced too.
+            .Some(o) => if !keep && (replaced.contains(o.id) || o.network_mode != draft.network_mode) { replace(p, o, c, renew)? } else { tell(" Container ${o.name} ${if core.alive(p, o.id) { "Running" } else { "Exists" }}") },
+        }
+    }
+}
+
+/// `network_mode: service:x` with the id of x's container.
+priv fn resolved(p: core.Paths, project: compose.Project, s: compose.Service) -> core.Container needs { images.Host } fails { core.Failed } {
+    let c = s.draft.clone()
+    let other = std.text.strip_prefix(c.network_mode, "service:") ?? return c
+    let shared = members(p, project, [other.clone()])?
+    if shared.len() == 0 { fail core.Failed { why: "service \"${s.name}\" shares the network of \"$other\", which has no container" } }
+    c.network_mode = "container:${shared[0].c.id}"
+    c
+}
+
+priv fn condition_word(c: compose.Condition) -> str { match c { .Started => "service_started", .Healthy => "service_healthy", .Completed => "service_completed_successfully" } }
+
+priv fn labelled(p: core.Paths, project: compose.Project, s: compose.Service, draft: core.Container, number: u64) -> core.Container needs { images.Host } fails { core.Failed } {
+    let c = draft.clone()
+    if c.name == "" { c.name = "${project.name}-${s.name}-$number" }
+    let after: Vec<str> = ["${d.service}:${condition_word(d.condition)}:${d.restart}" for d in s.depends_on]
+    for (name, value) in [
+        ("config-hash", s.hash()), ("container-number", "$number"), ("depends_on", std.text.join(after, ",")), ("image", images.inspect(p, c.image)?.id.clone()),
+        ("oneoff", "False"), ("project", project.name.clone()), ("project.config_files", std.text.join(project.files, ",")), ("project.working_dir", project.dir.clone()),
+        ("service", s.name.clone()), ("version", COMPOSE_VERSION.clone()),
+    ] { c.labels.insert("$LABEL.$name", value.clone()) }
+    c
+}
+
+/// The new one takes the old one's name and unnamed volumes. The old one goes last, so that a failure loses nothing.
+priv fn replace(p: core.Paths, old: core.Container, move c: core.Container, renew: bool) needs { images.Host } fails { core.Failed } {
+    monitor.stop(p, old, old.stop_timeout)?
+    if !renew {
+        for m in old.mounts {
+            let covered = c.mounts.any({ (n: core.Mount) -> bool => n.target == m.target && n.source != "" })
+            if !m.anonymous || covered { continue }
+            c.mounts = [n.clone() for n in c.mounts if n.target != m.target]
+            c.mounts.push(m.clone())
+        }
+    }
+    engine.rename(p, old, "${core.short(old.id)}_${old.name}")?
+    let made = try engine.create(p, c, .Never)
+    if made is .Err(e) {
+        let _ = try engine.rename(p, core.find_container(p, old.id)?, old.name)
+        fail e.clone()
+    }
+    engine.remove(p, core.find_container(p, old.id)?, true, renew)?
+    tell(" Container ${old.name} Recreated")
+}
+
+/// Starts each service once those it depends on are as far as it asks. Returns all their containers. `end` is the time to
+/// give up, 0 for never.
+priv fn start_all(p: core.Paths, project: compose.Project, services: Vec<compose.Service>, end: u64) -> Vec<Member> needs { images.Host } fails { core.Failed } {
+    let started: Vec<str> = []
+    let out: Vec<Member> = []
+    let waiting = services.clone()
+    while waiting.len() > 0 {
+        let later: Vec<compose.Service> = []
+        for s in waiting {
+            if !can_start(p, project, s, services, started)? { later.push(s.clone()); continue }
+            let own = members(p, project, [s.name.clone()])?
+            change_all(p, [m.clone() for m in own if !core.alive(p, m.c.id)], .Start)?
+            started.push(s.name.clone())
+            for m in own { out.push(m.clone()) }
+        }
+        if later.len() == waiting.len() {
+            if end > 0 && std.sys.Clock.now() > end { fail core.Failed { why: "timeout waiting for dependencies" } }
+            core.sleep_ms(50)
+        }
+        waiting = later
+    }
+    out
+}
+
+/// Dependencies outside `services` were left out on purpose (`--no-deps`).
+priv fn can_start(p: core.Paths, project: compose.Project, s: compose.Service, services: Vec<compose.Service>, started: Vec<str>) -> bool needs { images.Host } fails { core.Failed } {
+    for d in s.depends_on {
+        let .Some(other) = services.find({ (o: compose.Service) -> bool => o.name == d.service }) else { continue }
+        if !started.contains(d.service) { return false }
+        match try has_reached(p, project, other, d.condition) {
+            .Ok(yes) => if !yes { return false },
+            .Err(e) => {
+                if d.required { fail e.clone() }
+                tell("optional dependency \"${d.service}\" failed to start: ${e.why}")
+            },
+        }
+    }
+    true
+}
+
+/// The service's containers. Fails when someone removed one, since what isn't there can't be ready.
+priv fn all_there(p: core.Paths, project: compose.Project, service: compose.Service) -> Vec<Member> needs { images.Host } fails { core.Failed } {
+    let out = members(p, project, [service.name.clone()])?
+    if out.len() < service.scale { fail core.Failed { why: "a container of service \"${service.name}\" is missing" } }
+    out
+}
+
+/// Fails when it never will.
+priv fn has_reached(p: core.Paths, project: compose.Project, service: compose.Service, condition: compose.Condition) -> bool needs { images.Host } fails { core.Failed } {
+    if condition is .Started { return true }
+    for m in all_there(p, project, service)? {
+        let s = monitor.state(p, m.c.id)?
+        if condition is .Completed {
+            if !(s.status is .Exited) { return false }
+            if s.exit_code != 0 { fail core.Failed { why: "service \"${service.name}\" didn't complete successfully: exit ${s.exit_code}" } }
+            continue
+        }
+        if s.status is .Exited || s.status is .Dead { fail core.Failed { why: "dependency failed to start: container ${m.c.name} exited (${s.exit_code})" } }
+        match s.health {
+            .Healthy => (),
+            .Starting => return false,
+            .Unhealthy => fail core.Failed { why: "dependency failed to start: container ${m.c.name} is unhealthy" },
+            .None => if s.status is .Running { fail core.Failed { why: "dependency failed to start: container ${m.c.name} has no healthcheck configured" } } else { return false },
+        }
+    }
+    true
+}
+
+/// `--wait`: until every service is healthy, or runs if it has no health check. One that others need completed has to be.
+priv fn wait_ready(p: core.Paths, project: compose.Project, services: Vec<compose.Service>, end: u64) needs { images.Host } fails { core.Failed } {
+    for s in services {
+        let ends = services.any({ (o: compose.Service) -> bool => o.depends_on.any({ (d: compose.Dependency) -> bool => d.service == s.name && d.condition is .Completed }) })
+        while !is_ready(p, project, s, ends)? {
+            if end > 0 && std.sys.Clock.now() > end { fail core.Failed { why: "application not healthy in time" } }
+            core.sleep_ms(50)
+        }
+    }
+}
+
+priv fn is_ready(p: core.Paths, project: compose.Project, service: compose.Service, ends: bool) -> bool needs { images.Host } fails { core.Failed } {
+    if ends { return has_reached(p, project, service, .Completed)? }
+    for m in all_there(p, project, service)? {
+        let s = monitor.state(p, m.c.id)?
+        if s.status is .Exited || s.status is .Dead { fail core.Failed { why: "container ${m.c.name} exited (${s.exit_code})" } }
+        if s.health is .Unhealthy { fail core.Failed { why: "container ${m.c.name} is unhealthy" } }
+        if !(s.status is .Running) || s.health is .Starting { return false }
+        // Without a health check, half a second tells a command that fails at once from one that runs. Docker looks as late.
+        if s.health is .None && std.sys.Clock.wall().ns.to_u64() < s.started + 500000000 { return false }
+        tell(" Container ${m.c.name} ${if s.health is .Healthy { "Healthy" } else { "Running" }}")
+    }
+    true
+}
+
+/// A container beside the service's own, for one command.
+fn compose_run(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let project = load_project(from)?
+    let name = g.words[0].clone()
+    let s = project.service(name)?
+    let tty = !g.on("no-tty") && is_terminal(0) && is_terminal(1)
+    let extra: Vec<core.Mount> = []
+    let here = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    for text in g.all("volume") { extra.push(engine.parse_volume(text, here)?) }
+    sandbox.enter(p)?
+    let before: Vec<compose.Service> = if g.on("no-deps") { [] } else { [o.clone() for o in project.chosen([name.clone()], true)? if o.name != name] }
+    if before.len() > 0 {
+        make_all(p, project, before, Given { command: "compose run", words: [] })?
+        let _ = start_all(p, project, before, 0)?
+        let started: Vec<str> = [o.name.clone() for o in before]
+        while !can_start(p, project, s, before, started)? { core.sleep_ms(50) }
+    }
+    get_images(p, project, [s.clone()], g)?
+    make_resources(p, project, [s.clone()])?
+
+    let c = labelled(p, project, s, resolved(p, project, s)?, 1)?
+    c.labels.insert("$LABEL.oneoff", "True")
+    c.name = if g.has("name") { g.last("name") } else { "${project.name}-$name-run-${core.short(core.new_id()?)}" }
+    if !g.on("service-ports") { c.ports = [] }
+    for text in g.all("publish") { c.ports.append_move(engine.parse_ports(text)?) }
+    if !g.on("use-aliases") { for a in mut c.networks { a.aliases = [] } }
+    if g.words.len() > 1 { c.cmd = g.words.slice(1, g.words.len()) }
+    if g.has("entrypoint") {
+        c.entrypoint = compose.split_words(g.last("entrypoint"))?
+        if g.words.len() == 1 { c.cmd = [] }
+    }
+    for path in g.all("env-from-file") { c.env.append_move(engine.parse_env_file(path)?) }
+    for item in g.all("env") { if engine.env_item(item) is .Some(e) { c.env.push(e.clone()) } }
+    for (key, value) in pairs(g.all("label")).entries() { c.labels.insert(key.clone(), value.clone()) }
+    for m in extra { c.mounts = [o.clone() for o in c.mounts if o.target != m.target]; c.mounts.push(m.clone()) }
+    if g.has("user") { c.user = g.last("user") }
+    if g.has("workdir") { c.cwd = g.last("workdir") }
+    c.cap_add.append_move(g.all("cap-add"))
+    c.cap_drop.append_move(g.all("cap-drop"))
+    c.restart = core.Restart {}
+    c.auto_remove = g.on("rm")
+    c.tty = tty && !g.on("detach")
+    c.stdin_open = g.last("interactive") != "false" && !g.on("detach")
+    let made = engine.create(p, c, .Never)?
+    if g.on("detach") { engine.start(p, made)?; say(made.name); return 0 }
+    engine.run(p, made, made.stdin_open, true)?.to_u8()
+}
+
+fn compose_build(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = load_project(from)?
+    if g.on("push") { fail Usage { why: "compose build --push isn't supported by clot" } }
+    sandbox.enter(p)?
+    for s in project.chosen(g.words, g.on("with-dependencies"))? {
+        let b = s.build ?? continue
+        let o = b.clone()
+        for item in g.all("build-arg") { if engine.env_item(item) is .Some(e) { for (key, value) in pairs([e.clone()]).entries() { o.args.insert(key.clone(), value.clone()) } } }
+        if g.on("no-cache") { o.no_cache = true }
+        if g.on("pull") { o.pull = true }
+        o.quiet = g.on("quiet")
+        build_service(p, s, o)?
+    }
+    0
+}
+
+fn compose_pull(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = load_project(from)?
+    sandbox.enter(p)?
+    let services: Vec<compose.Service> = [s.clone() for s in project.chosen(g.words, g.on("include-deps"))? if s.build is .None]
+    let how = g.clone()
+    how.options.insert("pull", [if g.has("policy") { g.last("policy") } else { "always" }])
+    let done = try get_images(p, project, services, how)
+    if !g.on("ignore-pull-failures") { done? }
+    0
+}

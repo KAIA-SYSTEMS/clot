@@ -1,0 +1,9 @@
+clot is under the MIT License (LICENSE).
+
+lib/bpack and lib/oci come from bpack, Copyright (c) 2026 Anomaly, MIT License: https://github.com/anomalyco/bpack
+
+The system call filter in lib/sandbox/seccomp.blood restates Docker's default profile (seccomp/default.json of Moby) as
+numbers and kernel instructions. Copyright 2013-2018 Docker, Inc., Apache License 2.0: docs/licenses/Apache-2.0-moby.txt.
+This product includes software developed at Docker, Inc. (https://www.docker.com).
+
+clot isn't made or endorsed by Docker, Inc., the Podman project or Anomaly. Docker is a trademark of Docker, Inc.

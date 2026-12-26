@@ -1,0 +1,27 @@
+/N-a running true 0 healthy 0
+{"com.example.a":"b","z":"1"} b
+alpine:3.22 ["sleep","60"] null {"80/tcp":{},"81/tcp":{}} A=b
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+80/tcp 127.0.0.1;81/tcp ;
+["web"] 16 has an address
+volume N-v /data true
+bind /host false
+
+unless-stopped 67108864 N-n true
+code 1
+1 ID64
+
+code 1
+[]
+code 1
+{"team":"x"} local N-v
+N-n bridge 1 true
+alpine:3.22 linux/amd64 ["/bin/sh"]
+/N-a
+N-v
+--- stderr
+template parsing error: template: :1: executing "" at <.Nope>: map has no entry for key "Nope"
+error: no such object: N-none
+error: no such object: N-none
+--- exit 0

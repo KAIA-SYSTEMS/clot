@@ -1,0 +1,36 @@
+namespace core
+
+/// Work done in a child process, for what can't be undone in this one, such as joining a namespace.
+/// In the child `pid` is 0: it calls `finish` with its result. The parent calls `result`.
+pub struct Side { pid: i32, fd: i32 }
+
+pub fn split() -> Side needs { Host } fails { Failed } {
+    let ends = pipe()?
+    let pid = ok(try Sys.fork(), "fork")?
+    close(if pid == 0 { ends.a } else { ends.b })
+    Side { pid, fd: if pid == 0 { ends.b } else { ends.a } }
+}
+
+pub fn Side.finish(s: Side, r: Result<(), Failed>) needs { Sys } {
+    s.finish_with(match r { .Ok(_) => .Ok(""), .Err(e) => .Err(e.clone()) })
+}
+
+/// Also hands a text over. The first byte tells whether it's the answer or the error, and the error's code comes next.
+pub fn Side.finish_with(s: Side, r: Result<str, Failed>) needs { Sys } {
+    let _ = match r {
+        .Ok(text) => try write_all(s.fd, std.bytes.of_str("+$text")),
+        .Err(e) => try write_all(s.fd, std.bytes.of_str("-${e.code} ${e.why}")),
+    }
+    Sys.exit_now(0)
+}
+
+pub fn Side.result(s: Side) needs { Host } fails { Failed } { let _ = s.answer()? }
+
+pub fn Side.answer(s: Side) -> str needs { Host } fails { Failed } {
+    let said = read_up_to(s.fd, 65536)?
+    close(s.fd)
+    let _ = wait_for(s.pid)?
+    if said.starts_with("+") { return said[1..said.len()].clone() }
+    let space = said.find(" ") ?? fail Failed { why: "a helper process died", code: 125 }
+    fail Failed { why: said[space + 1..said.len()].clone(), code: (std.text.parse_u64(said[1..space]) ?? 1).to_u8() }
+}

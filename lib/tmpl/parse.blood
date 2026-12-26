@@ -1,0 +1,249 @@
+/// Reads Go's template language, the part `--format` uses.
+namespace tmpl
+
+enum Expr {
+    Dot,
+    Variable { name: str },
+    Literal { value: std.json.Value },
+    /// `of` holds one expression: `.A.B` is Dot with two fields.
+    Fields { of: Vec<Expr>, names: Vec<str> },
+    Call { name: str, args: Vec<Expr> },
+}
+
+enum Node {
+    Text { text: str },
+    Print { value: Expr },
+    Set { name: str, value: Expr },
+    If { value: Expr, then: Vec<Node>, otherwise: Vec<Node> },
+    With { name: str, value: Expr, then: Vec<Node>, otherwise: Vec<Node> },
+    /// `names` are the variables for the index and the value; either can be "".
+    Range { key: str, name: str, over: Expr, then: Vec<Node>, otherwise: Vec<Node> },
+}
+
+/// A stretch of plain text, or what is between `{{` and `}}`.
+priv struct Piece { action: bool, text: str }
+
+fn bad(why: str) -> core.Failed { core.Failed { why: "template parsing error: template: :1: $why" } }
+
+fn parse(template: str) -> Vec<Node> fails { core.Failed } {
+    let r = Reader { pieces: cut(template)?, at: 0 }
+    let nodes = r.block(false)?
+    if r.at < r.pieces.len() { fail bad("unexpected {{${r.pieces[r.at].text}}}") }
+    nodes
+}
+
+/// `{{-` and `-}}` eat the white space beside them.
+priv fn cut(template: str) -> Vec<Piece> fails { core.Failed } {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    let eat = false
+    while at < template.len() {
+        let open = template.find_from("{{", at) ?? template.len()
+        let text = template[at..open].clone()
+        if eat { text = text.trim_start().clone() }
+        if open == template.len() { out.push(Piece { action: false, text }); break }
+        let close = template.find_from("}}", open) ?? fail bad("unclosed action")
+        let inside = template[open + 2..close].clone()
+        if inside.starts_with("- ") { text = text.trim_end().clone(); inside = inside[2..inside.len()].clone() }
+        eat = inside.ends_with(" -")
+        if eat { inside = inside[0..inside.len() - 2].clone() }
+        out.push(Piece { action: false, text })
+        let action = inside.trim().clone()
+        if !action.starts_with("/*") { out.push(Piece { action: true, text: action }) }
+        at = close + 2
+    }
+    out
+}
+
+priv struct Reader { pieces: Vec<Piece>, at: u64 }
+
+/// Up to the `end` or `else` of this block, or of the whole template when it isn't `inner`.
+priv fn Reader.block(mut r: Reader, inner: bool) -> Vec<Node> fails { core.Failed } {
+    let out: Vec<Node> = []
+    while r.at < r.pieces.len() {
+        let piece = r.pieces[r.at].clone()
+        if !piece.action {
+            if piece.text != "" { out.push(.Text { text: piece.text }) }
+            r.at += 1
+            continue
+        }
+        let tokens = scan(piece.text)?
+        let word = tokens[0].text.clone()
+        if tokens[0].kind == .Name && (word == "end" || word == "else") {
+            if !inner { fail bad("unexpected {{$word}}") }
+            return out
+        }
+        r.at += 1
+        let known = tokens[0].kind == .Name && (word == "if" || word == "with" || word == "range")
+        out.push(if known { r.control(word, tokens.slice(1, tokens.len()))? } else { simple(tokens)? })
+    }
+    if inner { fail bad("unexpected EOF") }
+    out
+}
+
+priv fn Reader.control(mut r: Reader, word: str, tokens: Vec<Token>) -> Node fails { core.Failed } {
+    let head = heading(tokens)?
+    let then = r.block(true)?
+    let otherwise: Vec<Node> = []
+    let last = r.next_words()?
+    if last[0].text == "else" {
+        if last.len() > 1 {
+            // `else if` shares our `end`.
+            otherwise.push(r.control(last[1].text, last.slice(2, last.len()))?)
+            return node(word, move head, move then, move otherwise)
+        }
+        otherwise = r.block(true)?
+        if r.next_words()?[0].text != "end" { fail bad("expected end; found {{else}}") }
+    }
+    node(word, move head, move then, move otherwise)
+}
+
+priv fn Reader.next_words(mut r: Reader) -> Vec<Token> fails { core.Failed } {
+    r.at += 1
+    scan(r.pieces[r.at - 1].text)?
+}
+
+priv fn node(word: str, move h: Heading, move then: Vec<Node>, move otherwise: Vec<Node>) -> Node {
+    if word == "if" { return .If { value: h.value, then, otherwise } }
+    if word == "with" { return .With { name: h.name, value: h.value, then, otherwise } }
+    .Range { key: h.key, name: h.name, over: h.value, then, otherwise }
+}
+
+/// `$i, $v := value`, `$v := value` or `value`.
+priv struct Heading { key: str = "", name: str = "", value: Expr }
+
+priv fn heading(tokens: Vec<Token>) -> Heading fails { core.Failed } {
+    let n = tokens.len()
+    if n > 2 && tokens[0].kind == .Variable && tokens[1].text == ":=" {
+        return Heading { name: tokens[0].text.clone(), value: pipeline(tokens.slice(2, n))? }
+    }
+    if n > 4 && tokens[0].kind == .Variable && tokens[1].text == "," && tokens[3].text == ":=" {
+        return Heading { key: tokens[0].text.clone(), name: tokens[2].text.clone(), value: pipeline(tokens.slice(4, n))? }
+    }
+    Heading { value: pipeline(tokens)? }
+}
+
+priv fn simple(tokens: Vec<Token>) -> Node fails { core.Failed } {
+    if tokens.len() > 2 && tokens[0].kind == .Variable && (tokens[1].text == ":=" || tokens[1].text == "=") {
+        return .Set { name: tokens[0].text.clone(), value: pipeline(tokens.slice(2, tokens.len()))? }
+    }
+    .Print { value: pipeline(tokens)? }
+}
+
+@derive(std.Eq, Copy) priv enum Shape { Name, Variable, Field, Text, Number, Sign }
+
+/// `spaced`: white space comes before it, which tells `f .A` from `(f).A`.
+priv struct Token { kind: Shape, text: str, spaced: bool }
+
+priv fn scan(action: str) -> Vec<Token> fails { core.Failed } {
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    while true {
+        let from = at
+        while at < action.len() && (action.byte(at) == ' ' || action.byte(at) == '\t' || action.byte(at) == '\n') { at += 1 }
+        if at == action.len() { break }
+        let spaced = at > from
+        let start = at
+        let b = action.byte(at)
+        if b == '"' || b == '`' {
+            at = string_end(action, at)?
+            let raw = action[start..at].clone()
+            let text = if b == '`' { raw[1..raw.len() - 1].clone() } else { std.json.decode<str>(raw) ?? fail bad("bad string $raw") }
+            out.push(Token { kind: .Text, text, spaced })
+            continue
+        }
+        at += 1
+        let kind: Shape = .Sign
+        if b == '.' || b == '$' || is_word(b) || (b == '-' && at < action.len() && std.text.is_ascii_digit(action.byte(at))) {
+            while at < action.len() && (is_word(action.byte(at)) || (std.text.is_ascii_digit(b) && action.byte(at) == '.')) { at += 1 }
+            kind = if b == '.' { .Field } else if b == '$' { .Variable } else if std.text.is_ascii_digit(b) || b == '-' { .Number } else { .Name }
+        } else if b == ':' && at < action.len() && action.byte(at) == '=' { at += 1 }
+        let text = action[if kind == .Field { start + 1 } else { start }..at].clone()
+        out.push(Token { kind, text, spaced })
+    }
+    if out.len() == 0 { fail bad("missing value for command") }
+    out
+}
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn string_end(s: str, from: u64) -> u64 fails { core.Failed } {
+    let quote = s.byte(from)
+    let at = from + 1
+    while at < s.len() {
+        if s.byte(at) == quote { return at + 1 }
+        if s.byte(at) == '\\' && quote == '"' { at += 1 }
+        at += 1
+    }
+    fail bad("unterminated quoted string")
+}
+
+priv fn pipeline(tokens: Vec<Token>) -> Expr fails { core.Failed } {
+    let at: u64 = 0
+    let e = piped(tokens, mut at)?
+    if at < tokens.len() { fail bad("unexpected ${tokens[at].text}") }
+    e
+}
+
+/// `a | f b` is `f b a`.
+priv fn piped(tokens: Vec<Token>, mut at: u64) -> Expr fails { core.Failed } {
+    let value = command(tokens, mut at, .None)?
+    while at < tokens.len() && tokens[at].text == "|" && tokens[at].kind == .Sign {
+        at += 1
+        value = command(tokens, mut at, .Some(value))?
+    }
+    value
+}
+
+priv fn command(tokens: Vec<Token>, mut at: u64, move last: Option<Expr>) -> Expr fails { core.Failed } {
+    if at == tokens.len() { fail bad("missing value for command") }
+    let name = ""
+    if tokens[at].kind == .Name && !is_constant(tokens[at].text) {
+        name = tokens[at].text.clone()
+        at += 1
+    } else if tokens[at].kind == .Field && tokens[at].text == "Label" {
+        // The one method Docker's rows have.
+        name = ".Label"
+        at += 1
+    }
+    let args: Vec<Expr> = []
+    while at < tokens.len() && tokens[at].text != "|" && !(tokens[at].kind == .Sign && tokens[at].text == ")") { args.push(operand(tokens, mut at)?) }
+    if last is .Some(e) { args.push(e.clone()) }
+    if name != "" { return .Call { name, args } }
+    if args.len() != 1 { fail bad("can't give argument to non-function") }
+    args[0].clone()
+}
+
+priv fn is_constant(word: str) -> bool { word == "true" || word == "false" || word == "nil" }
+
+priv fn operand(tokens: Vec<Token>, mut at: u64) -> Expr fails { core.Failed } {
+    let t = tokens[at].clone()
+    at += 1
+    let names: Vec<str> = []
+    let base: Expr = match t.kind {
+        .Text => .Literal { value: .Str { value: t.text } },
+        .Number => .Literal { value: .Number { value: std.json.Number { text: t.text } } },
+        .Variable => .Variable { name: t.text },
+        .Field => { if t.text != "" { names.push(t.text) }; .Dot },
+        .Name => constant(t.text)?,
+        .Sign => {
+            if t.text != "(" { fail bad("unexpected \"${t.text}\"") }
+            let inner = piped(tokens, mut at)?
+            if at == tokens.len() || tokens[at].text != ")" { fail bad("unclosed left paren") }
+            at += 1
+            inner
+        },
+    }
+    while at < tokens.len() && tokens[at].kind == .Field && !tokens[at].spaced {
+        names.push(tokens[at].text.clone())
+        at += 1
+    }
+    if names.len() == 0 { return base }
+    .Fields { of: [base], names }
+}
+
+priv fn constant(word: str) -> Expr fails { core.Failed } {
+    if word == "nil" { return .Literal { value: .Null } }
+    if word == "true" || word == "false" { return .Literal { value: .Bool { value: word == "true" } } }
+    .Call { name: word.clone(), args: [] }
+}

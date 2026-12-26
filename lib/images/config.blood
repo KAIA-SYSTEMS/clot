@@ -1,0 +1,96 @@
+/// Manifests and image configs as registries and Docker write them.
+namespace images
+
+@derive(std.Json) struct Platform { os: str = "", architecture: str = "", variant: Option<str> = .None }
+@derive(std.Json) struct Descriptor { mediaType: str = "", digest: str, size: u64, platform: Option<Platform> = .None }
+@derive(std.Json) struct Index { manifests: Vec<Descriptor> = [] }
+@derive(std.Json) struct Manifest { config: Descriptor, layers: Vec<Descriptor> }
+
+@derive(std.Json) priv struct Probe {
+    Test: Option<Vec<str>> = .None
+    Interval: u64 = 0
+    Timeout: u64 = 0
+    StartPeriod: u64 = 0
+    StartInterval: u64 = 0
+    Retries: u64 = 0
+}
+@derive(std.Json) priv struct Settings {
+    Env: Option<Vec<str>> = .None
+    Entrypoint: Option<Vec<str>> = .None
+    Cmd: Option<Vec<str>> = .None
+    WorkingDir: Option<str> = .None
+    User: Option<str> = .None
+    Labels: Option<Map<str, str>> = .None
+    Volumes: Option<Map<str, std.json.Value>> = .None
+    ExposedPorts: Option<Map<str, std.json.Value>> = .None
+    StopSignal: Option<str> = .None
+    Healthcheck: Option<Probe> = .None
+    Shell: Option<Vec<str>> = .None
+}
+@derive(std.Json) priv struct Rootfs { r#type: str = "layers", diff_ids: Vec<str> = [] }
+@derive(std.Json) priv struct Config {
+    architecture: str = "amd64"
+    os: str = "linux"
+    created: Option<str> = .None
+    config: Option<Settings> = .None
+    rootfs: Rootfs
+}
+
+/// Reads an image config. `size` and `tags` are the caller's to fill in.
+fn read_config(raw: str) -> Image fails { core.Failed } {
+    let c = try { std.json.decode<Config>(raw)? } catch { e => fail core.Failed { why: "bad image config: ${e.format()}" } }
+    let s = c.config ?? Settings {}
+    let i = Image {
+        id: "sha256:${oci.digest(raw)}", created: c.created ?? "", architecture: c.architecture.clone(), layers: c.rootfs.diff_ids.clone(),
+        env: s.Env ?? [], entrypoint: s.Entrypoint ?? [], cmd: s.Cmd ?? [], cwd: s.WorkingDir ?? "", user: s.User ?? "",
+        labels: s.Labels ?? Map.new(), volumes: keys(s.Volumes), exposed: keys(s.ExposedPorts), stop_signal: s.StopSignal ?? "",
+        health: health(s.Healthcheck), root: root_of(c.rootfs.diff_ids),
+    }
+    i
+}
+
+priv fn keys(m: Option<Map<str, std.json.Value>>) -> Vec<str> {
+    let some = m ?? return []
+    let out = some.keys()
+    out.sort()
+    out
+}
+
+/// Zero means Docker's default.
+priv fn health(p: Option<Probe>) -> Option<core.Healthcheck> {
+    let h = p ?? return .None
+    let probe = h.Test ?? return .None
+    if probe.len() == 0 { return .None }
+    let out = core.Healthcheck { probe: probe.clone(), start_period: h.StartPeriod }
+    if h.Interval > 0 { out.interval = h.Interval }
+    if h.Timeout > 0 { out.timeout = h.Timeout }
+    if h.StartInterval > 0 { out.start_interval = h.StartInterval }
+    if h.Retries > 0 { out.retries = h.Retries }
+    .Some(out)
+}
+
+/// The config of an image built here.
+fn write_config(i: Image, shell: Vec<str>) -> str {
+    let volumes: Map<str, std.json.Value> = Map.new()
+    for v in i.volumes { volumes.insert(v.clone(), std.json.object().finish()) }
+    let ports: Map<str, std.json.Value> = Map.new()
+    for e in i.exposed { ports.insert(e.clone(), std.json.object().finish()) }
+    let probe: Option<Probe> = .None
+    if i.health is .Some(h) {
+        probe = .Some(Probe { Test: .Some(h.probe.clone()), Interval: h.interval, Timeout: h.timeout, StartPeriod: h.start_period, StartInterval: h.start_interval, Retries: h.retries })
+    }
+    std.json.encode(Config {
+        architecture: i.architecture.clone(), created: if i.created == "" { .None } else { .Some(i.created.clone()) }, rootfs: Rootfs { diff_ids: i.layers.clone() },
+        config: .Some(Settings {
+            Env: .Some(i.env.clone()), Entrypoint: .Some(i.entrypoint.clone()), Cmd: .Some(i.cmd.clone()), WorkingDir: .Some(i.cwd.clone()), User: .Some(i.user.clone()),
+            Labels: .Some(i.labels.clone()), Volumes: .Some(volumes), ExposedPorts: .Some(ports), StopSignal: .Some(i.stop_signal.clone()), Healthcheck: probe,
+            Shell: .Some(shell.clone()),
+        }),
+    })
+}
+
+/// The `SHELL` an image config was made with, or nothing.
+fn shell_of(raw: str) -> Vec<str> {
+    let c = std.json.decode<Config>(raw) ?? return []
+    (c.config ?? Settings {}).Shell ?? []
+}

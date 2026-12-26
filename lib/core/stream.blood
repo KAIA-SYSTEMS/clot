@@ -1,0 +1,77 @@
+/// Moving bytes without ever waiting for the other side.
+namespace core
+
+pub const POLLIN: i16 = 1
+pub const POLLOUT: i16 = 4
+pub const CHUNK: u64 = 65536
+
+/// Bytes on their way to a descriptor that may not be ready for them.
+pub struct Queue { data: std.bytes.Bytes, sent: u64 = 0 }
+
+pub fn Queue.new() -> Queue { Queue { data: std.bytes.Bytes.new() } }
+pub fn Queue.len(q: Queue) -> u64 { q.data.len() - q.sent }
+
+/// Writes what fits now. False when nobody will read the rest.
+pub fn Queue.flush(mut q: Queue, fd: i32) -> bool needs { Sys } {
+    while q.len() > 0 {
+        let n = try { Sys.write(fd, q.data.view_range(q.sent, q.data.len()))? } catch { e => {
+            if e.code == std.os.EINTR { continue }
+            if e.code == std.os.EAGAIN { break }
+            q.data.clear()
+            q.sent = 0
+            return false
+        } }
+        q.sent += n.to_u64()
+    }
+    // Moving the rest down costs a copy, so only once most of the buffer is spent.
+    if q.sent * 2 >= q.data.len() {
+        q.data.consume(q.sent)
+        q.sent = 0
+    }
+    true
+}
+
+/// Reads once into the end of `into`. None at the end of the stream, 0 when there is nothing right now.
+pub fn take(fd: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { Sys } {
+    let old = into.len()
+    into.resize(old + CHUNK, 0)
+    let n = try { Sys.read(fd, mut into.slice_mut(old, old + CHUNK))? } catch { e => {
+        into.truncate(old)
+        // EIO is how a terminal says that its last program is gone.
+        return if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .Some(0) } else { .None }
+    } }
+    into.truncate(old + n.to_u64())
+    if n == 0 { .None } else { .Some(n.to_u64()) }
+}
+
+pub fn unblock(fd: i32) needs { Sys } fails { Failed } {
+    // F_SETFL, O_NONBLOCK
+    let _ = ok(try Sys.fcntl(fd, 4, 0x800), "fcntl")?
+}
+
+/// A descriptor to wait for; -1 takes no part.
+pub fn watch(fd: i32, events: i16) -> PollFd { PollFd { fd, events, revents: 0 } }
+
+/// `timeout` in milliseconds, -1 for ever.
+pub fn wait_any(mut fds: Vec<PollFd>, timeout: i64) needs { Sys } {
+    let count = fds.len()
+    let ms = std.num.min(timeout, 86400000).to_i32()
+    if (try Sys.poll(mut fds.slice_mut(0, count), count, ms)) is .Err(_) { for f in mut fds { f.revents = 0 } }
+}
+
+/// Blocks signals 1 to 64 as given by number and returns a descriptor that reads them.
+pub fn signals(numbers: [i32]) -> i32 needs { Sys } fails { Failed } {
+    let set = SigSet { bits: [0; 16] }
+    for n in numbers { set.bits[0] |= 1u64 << (n - 1).to_u64() }
+    let old = set
+    let _ = ok(try Sys.sigprocmask(0, set, mut old), "block signals")?
+    // SFD_CLOEXEC | SFD_NONBLOCK
+    raise(ok(try Sys.signalfd(-1, set, 0x80800), "signalfd")?)?
+}
+
+/// The next signal, or 0.
+pub fn next_signal(fd: i32) -> i32 needs { Sys } {
+    let raw: [u8; 128] = [0; 128]
+    if (Sys.read(fd, mut raw[0..128]) ?? 0) != 128 { return 0 }
+    raw[0].to_i32()
+}

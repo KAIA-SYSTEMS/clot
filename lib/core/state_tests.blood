@@ -1,0 +1,27 @@
+namespace core
+
+priv fn sample(id: str, name: str, created: u64) -> Container {
+    Container { id: id.clone(), name: name.clone(), created, image: "alpine", image_id: "sha256:0", root: "/r",
+        labels: Map.new(), health: .Some(Healthcheck { probe: ["CMD", "true"] }),
+        ports: [Port { container_port: 5432 }] }
+}
+
+test "records survive a round trip and are found like Docker finds them" {
+    provide { std.sys.MemFs } {
+        let p = Paths { root: "/c", run: "/r" }
+        let a = sample("aa11", "db", 2)
+        a.labels.insert("k", "v \" quoted")
+        save_container(p, a)?
+        save_container(p, sample("ab22", "web", 1))?
+        assert load_container(p, "aa11")? == a
+        assert containers(p)[0].name == "web"
+        assert find_container(p, "/db")?.id == "aa11"
+        assert find_container(p, "ab")?.name == "web"
+        assert (try find_container(p, "a")) is .Err(_)
+        assert (try find_container(p, "")) is .Err(_)
+        assert load_state(p, "aa11")? == State {}
+        let s = State { status: .Running, pid: 7, exit_code: -1, ports: [Port { host_port: 99, container_port: 5432 }] }
+        save_state(p, "aa11", s)?
+        assert load_state(p, "aa11")? == s
+    }
+}

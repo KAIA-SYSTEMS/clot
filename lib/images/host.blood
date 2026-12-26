@@ -1,0 +1,4 @@
+namespace images
+
+/// `core.Host` plus what the registry client and builder call. Ask for this wherever images are reached.
+pub bundle Host = { core.Host, bpack.LinuxAttrs, bpack.LinuxBuild, http.HostLookup, std.tasks.Tasks }

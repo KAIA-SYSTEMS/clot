@@ -1,0 +1,65 @@
+--- what .dockerignore leaves out stays out, behind a link and in a mount too
+code 0
+file
+/ctx:
+.dockerignore
+Dockerfile
+alias
+big
+sub
+
+/ctx/sub:
+file
+one-N
+code 0
+3
+code 0
+0
+one-N
+two
+--- a file that changes during the build doesn't end up under another one's sum
+code 0
+changed
+code 0
+original-N
+--- files to a folder make no image
+code 0
+file
+[sh -c l
+--- one stage without the cache
+code 0
+code 0
+4
+code 0
+2
+--- a WORKDIR is there without a RUN
+code 0
+/copied
+/copied/N
+/copied/N/here
+/copied/N/here root 755
+--- stages that wait for themselves, and one lock taken twice
+code 1
+circular dependency detected on stage: a
+code 1
+code 0
+--- a build that is stopped leaves neither its secret nor its processes
+1
+1
+code 1
+0
+0
+0
+code 0
+0
+--- what prune is asked to keep
+1
+code 1
+code 125
+code 1
+N-go
+N-keep
+--- stderr
+Error response from daemon: invalid filter 'type'
+Error response from daemon: invalid filter 'nonsense'
+--- exit 0

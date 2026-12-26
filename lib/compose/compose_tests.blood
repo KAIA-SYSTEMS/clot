@@ -1,0 +1,54 @@
+namespace compose
+
+test "variables: defaults, required ones, dollars and nesting" {
+    provide { std.sys.SystemEnv } {
+        let v = Vars {}
+        let file = "A=one\nexport B='$$A x' # note\nC=\"$${A}\\ntwo\"\nD=plain # note\nE=\nF=a#b\n"
+        let _ = v.read_env(file)?
+        for (text, wanted) in [
+            ("$$A-$${B}", "one-$$A x"), ("$${C}", "one\ntwo"), ("$${D}$${F}", "plaina#b"), ("$${E:-x}$${E-x}", "x"), ("$${CLOT_NONE:-$${A}}", "one"),
+            ("$${A:+yes}$${CLOT_NONE:+no}", "yes"), ("$$$$A", "$$A"), ("$${A:?why}", "one"), ("$${CLOT_NONE}", ""),
+        ] { assert(v.expand(text, "x")? == wanted) }
+        assert(v.missing.len() == 1)
+        assert((try v.expand("$${CLOT_NONE:?set it}", "services.a.image")) is .Err(_))
+    }
+}
+
+test "files: merging, both ways to write things, names and dependencies" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let base = "services:\n  db: &db\n    image: postgres\n    command: postgres -c 'a b'\n    environment: [X=1, Y=2]\n    ports: ['127.0.0.1:5432:5432']\n    volumes: [data:/var/lib, ./conf:/conf:ro]\n  other:\n    <<: *db\n    image: redis\n    profiles: [extra]\nvolumes:\n  data:\n"
+        let over = "services:\n  db:\n    environment: {Y: 3}\n    command: [run]\n    volumes: [{type: bind, source: ./other, target: /conf}]\n    depends_on: {web: {condition: service_healthy}}\n  web:\n    build: .\n    healthcheck: {test: curl x, interval: 2s}\n"
+        let whole = merge(tidy(read_yaml(base, "a")?, "a")?, tidy(read_yaml(over, "b")?, "b")?, "")
+        let vars = Vars {}
+        let p = build_project("shop", "/srv", ["/srv/a"], [], mut vars, whole, true)?
+        let db = p.service("db")?
+        assert(db.draft.env == ["X=1", "Y=3"])
+        assert(db.draft.cmd == ["run"])
+        assert(db.draft.ports[0] == core.Port { host_ip: "127.0.0.1", host_port: 5432, container_port: 5432 })
+        assert(db.draft.mounts.len() == 2)
+        assert(db.draft.mounts[0].source == "shop_data")
+        assert(db.draft.mounts[1].source == "/srv/other")
+        assert(db.draft.networks[0] == core.Attachment { network: "shop_default", aliases: ["db"] })
+        assert(p.service("other")?.draft.cmd == ["postgres", "-c", "a b"])
+        assert(p.service("web")?.draft.image == "shop-web")
+        let all: Vec<str> = [s.name.clone() for s in p.chosen([], true)?]
+        assert(all == ["web", "db"])
+        let one: Vec<str> = [s.name.clone() for s in p.chosen(["db"], false)?]
+        assert(one == ["db"])
+    }
+}
+
+test "what isn't there is refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for text in ["services: {a: {image: x, volumes: ['v:/x']}}", "services: {a: {image: x, networks: [n]}}", "services: {a: {image: x, depends_on: [b]}}", "services: {a: {image: x, gpus: all}}", "services: {a: {}}"] {
+            let whole = tidy(read_yaml(text, "f")?, "f")?
+            let vars = Vars {}
+            assert((try build_project("p", "/", [], [], mut vars, whole, true)) is .Err(_))
+        }
+    }
+}
+
+test "a command is split as a shell would, whatever its letters" {
+    assert split_words("sh -c \"echo 'olá São Paulo'\" a\\ b '' é")? == ["sh", "-c", "echo 'olá São Paulo'", "a b", "", "é"]
+    assert (try split_words("echo \"open")) is .Err(_)
+}

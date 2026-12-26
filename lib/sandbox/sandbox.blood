@@ -1,0 +1,348 @@
+namespace sandbox
+
+priv const NEWCGROUP: u64 = 0x2000000
+priv const NEWUTS: u64 = 0x4000000
+priv const NEWIPC: u64 = 0x8000000
+priv const NEWPID: u64 = 0x20000000
+priv const CLONE_PARENT: u64 = 0x8000
+priv const INTO_CGROUP: u64 = 0x200000000
+
+/// Raw descriptors a container's process gets as 0, 1 and 2. For a terminal all three are its slave end.
+@derive(Copy) pub struct Io { stdin: i32 = 0, stdout: i32 = 1, stderr: i32 = 2 }
+
+/// A container that is built but waiting: its namespaces exist, its command hasn't run yet.
+/// `pid` is a direct child of the caller. Close both descriptors through `release`.
+pub struct Started { pid: i32, gate: i32, report: i32 }
+
+/// Builds the container's namespaces and root filesystem, up to but not including its command.
+/// `<container>/hosts`, `hostname` and `resolv.conf` must exist; they are bound over /etc.
+/// The caller must come from `fork`, or closing its terminal ends the container.
+pub fn start(p: core.Paths, c: core.Container, io: Io) -> Started needs { core.Host } fails { core.Failed } {
+    if c.entrypoint.len() + c.cmd.len() == 0 { fail core.Failed { why: "no command specified", code: 125 } }
+    let r = rights(c, false)?
+    let shared = shared_network(p, c)?
+    enter(p)?
+    for m in c.mounts { if m.kind is .Volume { mount_volume(p, core.load_volume(p, m.source)?)? } }
+    let group = make_cgroup(p, c)?
+    let gate = core.pipe()?
+    let report = core.pipe()?
+    let flags = NEWNS | NEWPID | NEWIPC | NEWUTS | (if own_network(c) { NEWNET } else { 0 }) | (if c.keep_id is .Some(_) { NEWUSER } else { 0 })
+    let cgroup = open_cgroup(group)?
+    let child = clone_beside(shared, flags, cgroup)?
+    if child == 0 {
+        core.close(gate.b)
+        core.close(report.a)
+        let failed = try first_process(p, c, io, r, gate.a, report.b)
+        send_failure(report.b, failed)
+    }
+    core.close(gate.a)
+    core.close(report.b)
+    if cgroup >= 0 { core.close(cgroup) }
+    if shared >= 0 { core.close(shared) }
+    let named = try name_users(c, child, gate.b)
+    if named is .Err(_) { let _ = try core.Sys.kill(child, 9) }
+    let word = try { core.read_up_to(report.a, 1)? } catch { _ => "" }
+    if word == "." { return Started { pid: child, gate: gate.b, report: report.a } }
+    core.close(gate.b)
+    let failure = blame(child, report.a, word)
+    finish(p, c)?
+    named?
+    fail failure
+}
+
+/// Lets the command run, and returns once it has started. Fails with code 126 or 127 when it can't; `pid` is then gone.
+pub fn release(move s: Started) needs { core.Host } fails { core.Failed } {
+    let _ = try core.write_all(s.gate, std.bytes.of_str("g"))
+    core.close(s.gate)
+    // A successful exec closes the other end without a word.
+    let word = core.read_up_to(s.report, 1)?
+    if word != "" { fail blame(s.pid, s.report, word) }
+    core.close(s.report)
+}
+
+/// Starts the keeper of the container with this process 1: a small process that waits for the caller to close the returned
+/// descriptor, or to die, and then ends the container. The kernel's own way (PR_SET_PDEATHSIG) stops working when a program
+/// changes user, as databases do. It also is the last user of the container's mounts: unmounting makes the kernel flush the
+/// whole disk they are on, which can take a second, and this way nobody waits for it.
+pub fn guard(pid: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    let mounts = core.raise(core.open_path("/proc/$pid/ns/mnt", 0)?)?
+    defer core.close(mounts)
+    let container = core.raise(find_process(pid)?)?
+    defer core.close(container)
+    let ends = core.pipe()?
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child == 0 {
+        for (from, to) in [(ends.a, 3i32), (mounts, 4), (container, 5)] { let _ = try core.Sys.dup2(from, to) }
+        let _ = try core.Sys.close_range(436, 6, 0xFFFFFFFF, 0)
+        let _ = try core.read_up_to(3, 1)
+        let _ = try core.Sys.pidfd_send_signal(424, 5, 9, 0, 0)
+        // Until the container's processes are gone too.
+        core.sleep_ms(100)
+        core.Sys.exit_now(0)
+    }
+    core.close(ends.a)
+    ends.b
+}
+
+/// Starts a command inside a running container and returns its pid, a direct child of the caller.
+pub fn exec(p: core.Paths, c: core.Container, container_pid: i32, e: core.Exec, io: Io) -> i32 needs { core.Host } fails { core.Failed } {
+    if e.args.len() == 0 { fail core.Failed { why: "no command specified", code: 125 } }
+    let r = rights(c, e.privileged)?
+    enter(p)?
+    let report = core.pipe()?
+    let number = core.pipe()?
+    // A process joins a pid namespace only for its children, and for good. So a helper joins, and starts the
+    // command as its sibling.
+    let helper = fork(p)?
+    if helper == 0 {
+        core.close(report.a)
+        core.close(number.a)
+        let failed = try join(p, c, container_pid, e, io, r, report.b, number.b)
+        send_failure(report.b, failed)
+    }
+    core.close(report.b)
+    core.close(number.b)
+    let _ = core.wait_for(helper)?
+    let text = core.read_up_to(number.a, 32)?
+    core.close(number.a)
+    let child = std.text.parse_i64(text) ?? 0
+    let word = core.read_up_to(report.a, 1)?
+    if word != "" { fail blame(child.to_i32(), report.a, word) }
+    core.close(report.a)
+    if child <= 0 { fail core.Failed { why: "the process that joins the container died", code: 125 } }
+    child.to_i32()
+}
+
+/// Opens the top folder of a container's filesystem, running or stopped. Open what is below it with `core.open_in`.
+/// `mounts` adds its volumes and folders of the host; without them it's the image and the container's own changes.
+/// A stopped container is mounted privately in this process, whose view of the files changes for good: call it in a
+/// process that starts no containers afterwards, with the container's lock held. It goes away with the process.
+pub fn open_root(p: core.Paths, c: core.Container, mounts: bool) -> i32 needs { core.Host } fails { core.Failed } {
+    enter(p)?
+    if core.alive(p, c.id) { return running_root(p, c)? }
+    let _ = core.ok(try core.Sys.unshare(NEWNS.to_i32()), "create a mount namespace")?
+    mount("none", "/", "", 0x44000, "")?
+    let cwd = core.open_path(".", core.O_PATH)?
+    let root = mount_overlay(p, c, on_disk(c, core.Owner { uid: 0, gid: 0 }))?
+    for m in user_mounts(p, c) {
+        // A folder of the host may be gone by now, which is no reason to refuse the rest.
+        if mounts && (m.kind is .Volume || (m.kind is .Bind && (std.sys.Fs.exists(m.source) ?? false))) { mount_one(p, root, m)? }
+    }
+    let _ = core.ok(try core.Sys.fchdir(cwd), "chdir")?
+    core.close(cwd)
+    root
+}
+
+priv fn running_root(p: core.Paths, c: core.Container) -> i32 needs { core.Host } fails { core.Failed } {
+    for _ in 0..500 {
+        let pid = core.load_state(p, c.id)?.pid
+        if pid > 0 {
+            let root = try core.open_path("/proc/$pid/root", core.O_PATH | core.O_DIRECTORY)
+            // It may restart meanwhile, and the number go to someone else.
+            if core.load_state(p, c.id)?.pid == pid && core.alive(p, c.id) { return root? }
+            if root is .Ok(fd) { core.close(fd) }
+        }
+        core.sleep_ms(10)
+    }
+    fail core.Failed { why: "container ${c.name} is restarting" }
+}
+
+priv fn own_network(c: core.Container) -> bool { c.network_mode != "host" && !c.network_mode.starts_with("container:") }
+
+/// The container whose network this one shares, as a pidfd: its number means nothing inside the new pid namespace. Or -1.
+priv fn shared_network(p: core.Paths, c: core.Container) -> i32 needs { core.Host } fails { core.Failed } {
+    let id = std.text.strip_prefix(c.network_mode, "container:") ?? return -1
+    let other = core.find_container(p, id)?
+    let state = core.load_state(p, other.id)?
+    if state.pid == 0 { fail core.Failed { why: "cannot join network of a non running container: ${other.id}", code: 125 } }
+    find_process(state.pid.to_i32())?
+}
+
+priv fn open_cgroup(path: str) -> i32 needs { core.Sys } fails { core.Failed } {
+    if path == "" { -1 } else { core.open_path(path, core.O_PATH | core.O_DIRECTORY)? }
+}
+
+/// `fork` into new namespaces and, when there is one, a cgroup (its folder's descriptor, or -1). Returns 0 in the child.
+priv fn clone_into(flags: u64, cgroup: i32) -> i32 needs { core.Sys } fails { core.Failed } {
+    // With CLONE_PARENT the signal at exit is the helper's own, SIGCHLD.
+    let args = core.CloneArgs { flags, exit_signal: if flags & CLONE_PARENT != 0 { 0 } else { 17 } }
+    if cgroup >= 0 {
+        args.flags |= INTO_CGROUP
+        args.cgroup = cgroup.to_u64()
+    }
+    core.ok(try core.Sys.clone3(435, args, 88), "create namespaces")?.to_i32()
+}
+
+/// The same, in the network of the process `shared` (a pidfd, or -1). A helper joins that one first: a new user namespace
+/// has no rights over a network that was there before.
+priv fn clone_beside(shared: i32, flags: u64, cgroup: i32) -> i32 needs { core.Sys } fails { core.Failed } {
+    if shared < 0 { return clone_into(flags, cgroup)? }
+    let number = core.pipe()?
+    let helper = core.ok(try core.Sys.fork(), "fork")?
+    if helper == 0 {
+        let made = try { join_namespaces(shared, NEWNET)?; clone_into(flags | CLONE_PARENT, cgroup)? }
+        if made is .Ok(0) {
+            core.close(number.a)
+            core.close(number.b)
+            return 0
+        }
+        let _ = try core.write_all(number.b, std.bytes.of_str(match made { .Ok(n) => "$n", .Err(e) => e.why.clone() }))
+        core.Sys.exit_now(0)
+    }
+    core.close(number.b)
+    let _ = core.wait_for(helper)?
+    let word = core.read_up_to(number.a, 4096)?
+    core.close(number.a)
+    (std.text.parse_i64(word) ?? fail core.Failed { why: word, code: 125 }).to_i32()
+}
+
+/// Tells a container with `keep_id` who its users are, which only someone outside may do. It waits for that at its gate.
+priv fn name_users(c: core.Container, child: i32, gate: i32) needs { core.Host } fails { core.Failed } {
+    let keep = c.keep_id ?? return
+    core.put("/proc/$child/uid_map", swapped(keep.uid, last_id("/proc/self/uid_map")?))?
+    core.put("/proc/$child/gid_map", swapped(keep.gid, last_id("/proc/self/gid_map")?))?
+    let _ = core.ok(try core.write_all(gate, std.bytes.of_str("m")), "talk to the container")?
+}
+
+/// The numbers that a user of the container has in its files, as the engine sees them.
+pub fn on_disk(c: core.Container, o: core.Owner) -> core.Owner {
+    let keep = c.keep_id ?? return o
+    core.Owner { uid: core.swap(o.uid, keep.uid), gid: core.swap(o.gid, keep.gid) }
+}
+
+/// Process 1 of a new container.
+priv fn first_process(p: core.Paths, c: core.Container, io: Io, r: Rights, gate: i32, report: i32) needs { core.Host } fails { core.Failed } {
+    die_with_parent()?
+    if c.keep_id is .Some(_) && core.read_up_to(gate, 1)? != "m" { core.Sys.exit_now(1) }
+    reset_signals()?
+    let _ = core.ok(try core.Sys.setsid(), "setsid")?
+    use_io(io, false)?
+    // Now that it sits in its cgroup, so that it sees that one as the top.
+    let _ = core.ok(try core.Sys.unshare(NEWCGROUP.to_i32()), "create a cgroup namespace")?
+    let _ = core.ok(try core.Sys.sethostname(std.bytes.of_str(c.hostname)), "set the hostname")?
+    if own_network(c) { loopback_up()? }
+    set_sysctls(c)?
+    build_root(p, c)?
+
+    let _ = core.ok(try core.write_all(report, std.bytes.of_str(".")), "talk to the monitor")?
+    // The end of the pipe instead of a byte: the monitor is gone.
+    if core.read_up_to(gate, 1)? != "g" { core.Sys.exit_now(1) }
+    if c.tty { take_terminal()? }
+    let args = c.entrypoint.clone()
+    for a in c.cmd { args.push(a.clone()) }
+    let cmd = Command { args, env: environment(c, [], c.tty), cwd: c.cwd.clone(), make_cwd: true, user: c.user.clone(), swap: may_swap(c), keep_id: c.keep_id is .Some(_) }
+    if c.init { return reap_for(cmd, r, report)? }
+    become(cmd, r)?
+}
+
+/// See `be_the_caller`. With `keep_id` the user has said who the caller is.
+priv fn may_swap(c: core.Container) -> bool {
+    if c.keep_id is .Some(_) { return false }
+    for m in c.mounts { if m.kind is .Bind { return true } }
+    false
+}
+
+/// In a namespace with users of its own a process starts as the caller. From here on /proc hides it, also from the monitor.
+priv fn be_root() needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.setgid(0), "become root")?
+    let _ = core.ok(try core.Sys.setuid(0), "become root")?
+}
+
+/// SIGKILL when the monitor dies. A program that changes user clears this; `finish` ends those.
+priv fn die_with_parent() needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.prctl(1, 9, 0, 0, 0), "PR_SET_PDEATHSIG")?
+}
+
+/// Linux's defaults for a container, as Docker sets them, then the user's.
+priv fn set_sysctls(c: core.Container) needs { core.Host } fails { core.Failed } {
+    if own_network(c) {
+        core.put("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")?
+        core.put("/proc/sys/net/ipv4/ping_group_range", "0 65535")?
+    }
+    for e in c.sysctls.entries() { core.put("/proc/sys/${e.0.replace(".", "/")}", e.1)? }
+}
+
+/// `--init`: stays process 1, starts the command below it, passes signals on and collects orphans.
+/// It keeps its capabilities, so the container can't look into it. With `keep_id` it stays the caller, or the monitor couldn't either.
+priv fn reap_for(cmd: Command, r: Rights, report: i32) needs { core.Host } fails { core.Failed } {
+    // Everything but the signals a crash raises: ILL TRAP ABRT BUS FPE SEGV SYS.
+    let all = core.SigSet { bits: [0; 16] }
+    all.bits[0] = ~0x400004F8u64
+    let old = all
+    let _ = core.ok(try core.Sys.sigprocmask(2, all, mut old), "block signals")?
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child == 0 {
+        reset_signals()?
+        return become(cmd, r)?
+    }
+    let _ = core.ok(try core.Sys.close_range(436, 3, 0xFFFFFFFF, 0), "close files")?
+    core.be_called("docker-init")?
+    let info = core.SigInfo { signo: 0, errno: 0, code: 0, pad: 0, rest: [0; 14] }
+    let status = core.CInt { value: 0 }
+    while true {
+        let sig = try core.Sys.sigwaitinfo(all, mut info)
+        if sig is .Ok(17) {
+            while true {
+                let gone = core.Sys.waitpid(-1, mut status, 1) ?? break
+                if gone <= 0 { break }
+                if gone == child { core.Sys.exit_now(core.exit_code(status.value)) }
+            }
+        } else if sig is .Ok(n) {
+            // A positive code is the terminal's Ctrl-C, which the command already got.
+            if info.code <= 0 { let _ = try core.Sys.kill(child, n) }
+        }
+    }
+}
+
+priv fn join_namespaces(pidfd: i32, kinds: u64) needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.setns(pidfd, kinds.to_i32()), "join the container")?
+}
+
+/// A descriptor for a process, which keeps meaning that one when the number is used again.
+pub fn find_process(pid: i32) -> i32 needs { core.Sys } fails { core.Failed } {
+    core.ok(try core.Sys.pidfd_open(434, pid.to_i64(), 0), "find the container's process")?.to_i32()
+}
+
+/// The helper of `exec`.
+priv fn join(p: core.Paths, c: core.Container, pid: i32, e: core.Exec, io: Io, r: Rights, report: i32, number: i32) needs { core.Host } fails { core.Failed } {
+    let cgroup = open_cgroup(cgroup(p, c.id)?)?
+    use_io(io, false)?
+    // The host's network namespace isn't ours to join, and this process is in it already.
+    let network = if c.network_mode == "host" { 0 } else { NEWNET }
+    // PR_SET_DUMPABLE: here it is the caller first, as others in the container may be, and they mustn't look into it.
+    if c.keep_id is .Some(_) { let _ = core.ok(try core.Sys.prctl(4, 0, 0, 0, 0), "PR_SET_DUMPABLE")? }
+    let target = find_process(pid)?
+    join_namespaces(target, NEWNS | NEWPID | NEWIPC | NEWUTS | network | (if c.keep_id is .Some(_) { NEWUSER } else { 0 }))?
+    let child = clone_into(CLONE_PARENT, cgroup)?
+    if child == 0 {
+        core.close(number)
+        // Only from inside the container's cgroup: seen from its namespace, no other cgroup exists.
+        join_namespaces(target, NEWCGROUP)?
+        reset_signals()?
+        let _ = core.ok(try core.Sys.setsid(), "setsid")?
+        if e.tty { control_terminal()? }
+        let cwd = if e.cwd == "" { c.cwd.clone() } else { e.cwd.clone() }
+        let user = if e.user == "" { c.user.clone() } else { e.user.clone() }
+        become(Command { args: e.args.clone(), env: environment(c, e.env, e.tty), cwd, user, swap: may_swap(c), keep_id: c.keep_id is .Some(_) }, r)?
+    }
+    let _ = core.ok(try core.write_all(number, std.bytes.of_str("$child")), "talk to the caller")?
+    core.Sys.exit_now(0)
+}
+
+/// Child side: the exit code as one character above '.', then the reason.
+priv fn send_failure(report: i32, r: Result<(), core.Failed>) needs { core.Sys } {
+    if r is .Err(e) {
+        let mark = match e.code { 126 => "6", 127 => "7", _ => "5" }
+        let _ = try core.write_all(report, std.bytes.of_str("$mark${e.why}"))
+    }
+    core.Sys.exit_now(1)
+}
+
+/// Parent side: collects the child and says why it failed.
+priv fn blame(child: i32, report: i32, mark: str) -> core.Failed needs { core.Sys } {
+    let why = try { core.read_up_to(report, 65536)? } catch { _ => "" }
+    core.close(report)
+    if child > 0 { let _ = try core.wait_for(child) }
+    let code: u8 = match mark { "6" => 126, "7" => 127, _ => 125 }
+    core.Failed { why: if mark == "" { "the container's first process died" } else { why }, code }
+}

@@ -1,0 +1,250 @@
+/// These run real containers from target/rootfs (tests/rootfs.sh) on an engine of their own in target/test-sandbox.
+namespace sandbox
+
+priv struct Ran { code: i32, out: str }
+
+priv fn engine() -> core.Paths needs { std.sys.Fs } fails { core.Failed } {
+    let here = std.sys.Fs.resolve("target") ?? fail core.Failed { why: "run from the repository" }
+    if !is_there("$here/rootfs/bin/busybox") { fail core.Failed { why: "run tests/rootfs.sh first" } }
+    core.Paths { root: "$here/test-sandbox", run: "$here/test-sandbox/run" }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn sample(id: str, script: str) -> core.Container {
+    core.Container { id: id.clone(), name: id.clone(), created: 1, image: "alpine", image_id: "", root: "", hostname: "box",
+        network_mode: "none", cmd: ["/bin/sh", "-c", script.clone()] }
+}
+
+/// Plays the monitor: runs a container to its end in a child process, since the test program itself has threads.
+priv fn play(c: core.Container) -> Ran needs { core.Host } fails { core.Failed } {
+    let p = engine()?
+    let ends = core.pipe()?
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child == 0 {
+        let code = try { watch(p, c, ends.b)? } catch { e => {
+            let _ = try core.write_all(ends.b, std.bytes.of_str(e.why))
+            e.code.to_i32()
+        } }
+        core.Sys.exit_now(code)
+    }
+    core.close(ends.b)
+    let out = core.read_up_to(ends.a, 1000000)?
+    core.close(ends.a)
+    Ran { code: core.wait_for(child)?, out }
+}
+
+priv fn watch(p: core.Paths, given: core.Container, out: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    let c = given.clone()
+    if c.root == "" { c.root = p.root.replace("test-sandbox", "rootfs") }
+    enter(p)?
+    let _ = try std.sys.Fs.remove_tree(p.container(c.id))
+    core.save_container(p, c)?
+    for name in ["hosts", "hostname", "resolv.conf"] {
+        let _ = try std.sys.Fs.write_atomic("${p.container(c.id)}/$name", std.bytes.of_str("from $name\n"))
+    }
+    let s = start(p, c, Io { stdin: core.open_path("/dev/null", 0)?, stdout: out, stderr: out })?
+    let pid = s.pid
+    core.save_state(p, c.id, core.State { status: .Running, pid: pid.to_u64() })?
+    release(move s)?
+    let code = core.wait_for(pid)?
+    if finish(p, c)? { let _ = try core.write_all(out, std.bytes.of_str("oom")) }
+    code
+}
+
+/// Runs `e` in the container `id` as soon as that one is up.
+priv fn play_exec(id: str, e: core.Exec) -> Ran needs { core.Host } fails { core.Failed } {
+    let p = engine()?
+    let ends = core.pipe()?
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child == 0 {
+        let code = try { exec_when_up(p, id, e, ends.b)? } catch { x => {
+            let _ = try core.write_all(ends.b, std.bytes.of_str(x.why))
+            x.code.to_i32()
+        } }
+        core.Sys.exit_now(code)
+    }
+    core.close(ends.b)
+    let out = core.read_up_to(ends.a, 1000000)?
+    core.close(ends.a)
+    Ran { code: core.wait_for(child)?, out }
+}
+
+priv fn exec_when_up(p: core.Paths, id: str, e: core.Exec, out: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    for _ in 0..2000 {
+        // The container makes this file once its command runs.
+        if is_there("${p.container(id)}/upper/up") { break }
+        core.sleep_ms(1)
+    }
+    let c = core.load_container(p, id)?
+    let pid = core.load_state(p, id)?.pid
+    core.wait_for(exec(p, c, pid.to_i32(), e, Io { stdin: core.open_path("/dev/null", 0)?, stdout: out, stderr: out })?)?
+}
+
+test "a container is process 1 of its own machine, with Docker's rights and nothing of the caller's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let r = play(sample("t-basic", "echo $$$$ $$(id -u) $$(hostname) $$(ls /proc/self/fd | wc -l); grep CapEff /proc/self/status; cat /proc/self/cgroup /etc/hosts; exit 42"))?
+        assert r.out == "1 0 box 4\nCapEff:\t00000000a80425fb\n0::/\nfrom hosts\n"
+        assert r.code == 42
+    }
+}
+
+test "a command that can't run ends with Docker's code and words" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let missing = play(core.Container { cmd: ["nosuch"], ..sample("t-missing", "") })?
+        assert missing.out == "exec: \"nosuch\": executable file not found in $$PATH"
+        assert missing.code == 127
+        let refused = play(core.Container { cmd: ["/etc/passwd"], ..sample("t-refused", "") })?
+        assert refused.out == "exec: \"/etc/passwd\": permission denied"
+        assert refused.code == 126
+        assert play(core.Container { user: "ghost", ..sample("t-ghost", "id") })?.code == 126
+    }
+}
+
+test "users, groups and owners work beyond the caller's own id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        assert play(core.Container { user: "nobody", ..sample("t-nobody", "id -u; id -g; echo $$HOME; touch /x 2>&1; grep CapEff /proc/self/status") })?.out
+            == "65534\n65534\n/\ntouch: /x: Permission denied\nCapEff:\t0000000000000000\n"
+        assert play(core.Container { user: "999:998", ..sample("t-uid", "id -u; id -g") })?.out == "999\n998\n"
+        assert play(sample("t-chown", "touch /f && chown 999:999 /f && stat -c %u:%g /f"))?.out == "999:999\n"
+    }
+}
+
+test "the caller's own number owns the caller's files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let p = engine()?
+        let dir = "${p.root}/mine"
+        core.make_dir(dir)?
+        provide { std.mem.Arena } { let _ = core.ok(try core.Sys.chmod(core.cstr(dir)?, 0o700), "chmod")? }
+        let uid = core.Sys.getuid()
+        let gid = core.Sys.getgid()
+        let mounts: Vec<core.Mount> = [core.Mount { kind: .Bind, source: dir.clone(), target: "/mine" }]
+        let script = "id -u; id -g; echo hi > /mine/f && stat -c %u:%g /mine/f; grep CapEff /proc/self/status"
+        let r = play(core.Container { user: "$uid:$gid", mounts, ..sample("t-mine", script) })?
+        assert r.out == "$uid\n$gid\n$uid:$gid\nCapEff:\t0000000000000000\n"
+        assert (std.sys.Fs.read_text("$dir/f") ?? "") == "hi\n"
+        assert play(core.Container { user: "$uid:$gid", ..sample("t-other", "stat -c %u:%g /etc") })?.out == "0:0\n"
+    }
+}
+
+test "mounts land in order, read-only ones refuse writes and volumes keep files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let p = engine()?
+        core.save_volume(p, core.Volume { name: "keep", created: 1 })?
+        let mounts: Vec<core.Mount> = [
+            core.Mount { kind: .Bind, source: p.volume("keep"), target: "/data/deep", read_only: true },
+            core.Mount { kind: .Volume, source: "keep", target: "/data" },
+            core.Mount { kind: .Tmpfs, target: "/t", options: "size=1m,mode=700" },
+        ]
+        let r = play(core.Container { mounts, ..sample("t-mounts", "ls /data/deep; echo a > /data/deep/x; echo kept > /data/file; stat -c %a /t; stat -f -c %b /t") })?
+        assert r.out == "_data\nvolume.json\n/bin/sh: can't create /data/deep/x: Read-only file system\n700\n256\n"
+        assert (std.sys.Fs.read_text("${p.volume_data("keep")}/file") ?? "") == "kept\n"
+        let gone = play(core.Container { mounts: [core.Mount { kind: .Bind, source: "/no/such", target: "/x" }], ..sample("t-gone", "true") })?
+        assert gone.out == "bind source path does not exist: /no/such"
+    }
+}
+
+test "links in an image can't take a mount out of the container" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let p = engine()?
+        let root = "${p.root}/evil"
+        let _ = try std.sys.Fs.remove_tree(root)
+        core.make_dir(root)?
+        let rootfs = p.root.replace("test-sandbox", "rootfs")
+        let copied: Option<std.sys.Output> = try std.sys.Process.run({
+            let cmd = std.sys.command("cp")
+            cmd.args = ["-a", "$rootfs/.", root.clone()]
+            cmd
+        })
+        assert copied is .Some(_)
+        provide { std.mem.Arena } { core.Sys.symlink(c"../../../../../../../../tmp", core.cstr("$root/away")?)? }
+        let r = play(core.Container { root, mounts: [core.Mount { kind: .Tmpfs, target: "/away/clot-escape" }], ..sample("t-evil", "ls /tmp") })?
+        assert r.out == "clot-escape\n"
+        assert !is_there("/tmp/clot-escape")
+    }
+}
+
+test "the kernel refuses what Docker refuses unless asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let script = "unshare -U true 2>&1; mount -t tmpfs x /mnt && echo mounted"
+        assert play(sample("t-filter", "$script 2>&1"))?.out == "unshare: unshare(0x10000000): Operation not permitted\nmount: permission denied (are you root?)\n"
+        assert play(core.Container { cap_add: ["SYS_ADMIN"], ..sample("t-admin", script) })?.out == "mounted\n"
+        assert play(core.Container { cap_drop: ["ALL"], cap_add: ["CAP_CHOWN"], ..sample("t-caps", "grep CapBnd /proc/self/status") })?.out == "CapBnd:\t0000000000000001\n"
+        assert play(core.Container { read_only: true, ..sample("t-ro", "touch /x 2>&1; touch /dev/shm/x && echo shm") })?.out == "touch: /x: Read-only file system\nshm\n"
+    }
+}
+
+test "limits hold" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let r = play(core.Container { memory: 20000000, ..sample("t-memory", "head -c 60m /dev/zero | tail -c 50m > /dev/null") })?
+        assert r.out.contains("Killed") && r.out.ends_with("oom")
+        assert play(core.Container { nano_cpus: 500000000, pids_limit: 20, ..sample("t-cpu", "cd /sys/fs/cgroup; cat cpu.max pids.max") })?.out == "50000 100000\n20\n"
+        assert play(core.Container { ulimits: ["nofile=100:200"], ..sample("t-files", "ulimit -n; ulimit -Hn") })?.out == "100\n200\n"
+    }
+}
+
+test "--init stays process 1, hides itself and passes the exit code on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let r = play(core.Container { init: true, ..sample("t-init", "echo $$$$; cat /proc/1/comm; readlink /proc/1/exe; exit 7") })?
+        assert r.out == "2\ndocker-init\n"
+        assert r.code == 7
+    }
+}
+
+test "exec joins a running container as another user" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let p = engine()?
+        let _ = try std.sys.Fs.remove_tree(p.container("t-exec"))
+        let background = core.ok(try core.Sys.fork(), "fork")?
+        if background == 0 {
+            let _ = try play(core.Container { env: ["FOO=bar"], cwd: "/usr", ..sample("t-exec", "touch /up; until [ -e /stop ]; do sleep 0.01; done") })
+            core.Sys.exit_now(0)
+        }
+        let e = core.Exec { args: ["/bin/sh", "-c", "id -u; echo $$FOO $$MORE; pwd; cat /proc/1/comm /proc/self/cgroup; exit 9"], env: ["MORE=1"], user: "daemon" }
+        let r = play_exec("t-exec", e)?
+        assert r.out == "2\nbar 1\n/usr\nsh\n0::/\n"
+        assert r.code == 9
+        assert play_exec("t-exec", core.Exec { args: ["nope"] })?.code == 127
+        assert play_exec("t-exec", core.Exec { args: ["touch", "/stop"] })?.code == 0
+        let _ = core.wait_for(background)?
+    }
+}
+
+test "a stopped container's files can be read with its volumes in place, by this process only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys } {
+        let p = engine()?
+        core.save_volume(p, core.Volume { name: "copied", created: 1 })?
+        let c = core.Container { mounts: [core.Mount { kind: .Volume, source: "copied", target: "/v" }], ..sample("t-copy", "echo one > /made; echo two > /v/kept") }
+        assert play(c)?.code == 0
+        let ends = core.pipe()?
+        let child = core.ok(try core.Sys.fork(), "fork")?
+        if child == 0 {
+            let got = try { read_both(p, "t-copy")? } catch { e => e.why }
+            let _ = try core.write_all(ends.b, std.bytes.of_str(got))
+            core.Sys.exit_now(0)
+        }
+        core.close(ends.b)
+        assert core.read_up_to(ends.a, 1000)? == "one\ntwo\n"
+        assert core.wait_for(child)? == 0
+        assert !is_there("${p.container("t-copy")}/merged/made")
+    }
+}
+
+priv fn read_both(p: core.Paths, id: str) -> str needs { core.Host } fails { core.Failed } {
+    let c = core.load_container(p, id)?
+    let root = open_root(p, c, true)?
+    let made = std.sys.Fs.read_text("/proc/self/fd/$root/made") ?? "none"
+    let kept = std.sys.Fs.read_text("/proc/self/fd/$root/v/kept") ?? "none"
+    "$made$kept"
+}

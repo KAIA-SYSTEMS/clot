@@ -1,0 +1,197 @@
+/// The five `prune` commands and `docker system prune`, printed under Docker's headings, and `docker system df`.
+namespace clot
+
+/// `kind` is the group's name; `docker container prune` arrives as `docker prune`.
+fn prune(p: core.Paths, kind: str, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let g = read_flags("$kind prune", args, "a,all filter= f,force volumes")?
+    if g.words.len() > 0 { fail Usage { why: "\"docker $kind prune\" accepts no arguments" } }
+    if g.on("volumes") && kind != "system" { fail Usage { why: "unknown flag: --volumes" } }
+    check_filters(g.all("filter"), match kind { "volume" => "label label!", "image" => "label label! until dangling", "builder" => "until", _ => "label label! until" })?
+    if g.on("volumes") && until(g)? > 0 { fail Usage { why: "ERROR: The \"until\" filter is not supported with \"--volumes\"" } }
+    let all = g.on("all")
+    confirm(g, "This will remove ${match kind {
+        "container" => "all stopped containers",
+        "network" => "all custom networks not used by at least one container",
+        "volume" => if all { "all local volumes not used by at least one container" } else { "anonymous local volumes not used by at least one container" },
+        "image" => if all { "all images without at least one container associated to them" } else { "all dangling images" },
+        "builder" => "all dangling build cache",
+        _ => "all stopped containers, unused networks, ${if all { "unused" } else { "dangling" }} images and unused build cache",
+    }}.")?
+    sandbox.enter(p)?
+    let whole = kind == "system"
+    let freed: u64 = 0
+    if whole || kind == "container" { freed += prune_containers(p, g)? }
+    if whole || kind == "network" { prune_networks(p, g)? }
+    if kind == "volume" || g.on("volumes") { freed += prune_volumes(p, g, all && !whole)? }
+    if whole || kind == "image" { freed += prune_images(p, g)? }
+    // Steps have no labels, so asking for some leaves them alone.
+    let by_label = filter_values(g.all("filter"), "label").len() + filter_values(g.all("filter"), "label!").len() > 0
+    if kind == "builder" || (whole && !by_label) { freed += prune_cache(p, until(g)?)? }
+    if kind != "network" { say("Total reclaimed space: ${size_text(freed)}") }
+    0
+}
+
+/// Each returns the bytes it freed.
+priv fn prune_containers(p: core.Paths, g: Given) -> u64 needs { images.Host } fails { core.Failed } {
+    let newest = newest_to_go(g)?
+    let freed: u64 = 0
+    let gone: Vec<str> = []
+    for c in core.containers(p) {
+        if core.alive(p, c.id) || c.created > newest || !labels_fit(g.all("filter"), c.labels) { continue }
+        let size = container_size(p, c)
+        if (try engine.remove(p, c, false, false)) is .Ok(_) { gone.push(c.id.clone()); freed += size }
+    }
+    list_gone("Containers", gone)
+    freed
+}
+
+priv fn prune_networks(p: core.Paths, g: Given) needs { images.Host } fails { core.Failed } {
+    let newest = newest_to_go(g)?
+    let used: Set<str> = Set.new()
+    for c in core.containers(p) { for a in c.networks { let _ = used.insert(a.network.clone()) } }
+    let gone: Vec<str> = []
+    for n in core.networks(p) {
+        if used.contains(n.name) || n.name == "bridge" || n.created > newest || !labels_fit(g.all("filter"), n.labels) { continue }
+        if (try net.remove(p, n.name)) is .Ok(_) { gone.push(n.name.clone()) }
+    }
+    list_gone("Networks", gone)
+}
+
+priv fn prune_volumes(p: core.Paths, g: Given, named: bool) -> u64 needs { images.Host } fails { core.Failed } {
+    let used = used_volumes(p)
+    let freed: u64 = 0
+    let gone: Vec<str> = []
+    for v in core.volumes(p) {
+        if used.contains(v.name) || !(v.anonymous || named) || !labels_fit(g.all("filter"), v.labels) { continue }
+        let size = images.size_of(p.volume_data(v.name))
+        if (try engine.volume_remove(p, v.name, false)) is .Ok(_) { gone.push(v.name.clone()); freed += size }
+    }
+    list_gone("Volumes", gone)
+    freed
+}
+
+priv fn prune_images(p: core.Paths, g: Given) -> u64 needs { images.Host } fails { core.Failed } {
+    let newest = newest_to_go(g)?
+    let used: Set<str> = Set.new()
+    for c in core.containers(p) { let _ = used.insert(c.image_id.clone()) }
+    let before = images.layers_size(p)
+    let gone: Vec<str> = []
+    for i in images.list(p)? {
+        if created_at(i) > newest { continue }
+        if used.contains(i.id) || (i.tags.len() > 0 && !g.on("all")) || !labels_fit(g.all("filter"), i.labels) { continue }
+        if (try images.remove(p, i.id, true)) is .Ok(lines) {
+            for l in lines { gone.push(l.replace("Untagged: ", "untagged: ").replace("Deleted: ", "deleted: ")) }
+        }
+    }
+    list_gone("Images", gone)
+    std.num.max(before, images.layers_size(p)) - images.layers_size(p)
+}
+
+priv fn prune_cache(p: core.Paths, age: u64) -> u64 needs { images.Host } fails { core.Failed } {
+    let .Some(freed) = images.prune_cache(p, age / 1000000000)? else {
+        tell("The build cache is in use by a build or a pull, so it stays.")
+        return 0
+    }
+    freed
+}
+
+priv fn list_gone(kind: str, names: Vec<str>) needs { std.sys.Stdio } {
+    if names.len() > 0 { say("Deleted $kind:\n${std.text.join(names, "\n")}\n") }
+}
+
+/// `--filter until=72h`, in nanoseconds; 0 without it.
+priv fn until(g: Given) -> u64 fails { core.Failed } {
+    let all = filter_values(g.all("filter"), "until")
+    if all.len() == 0 { 0 } else { core.parse_duration(all[0])? }
+}
+
+/// What was made after this moment stays.
+priv fn newest_to_go(g: Given) -> u64 needs { std.sys.Clock } fails { core.Failed } {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    now - std.num.min(now, until(g)?)
+}
+
+/// An image without a date counts as old.
+priv fn created_at(i: images.Image) -> u64 {
+    let t = std.time.parse_rfc3339(i.created) ?? return 0
+    if t.ns < 0 { 0 } else { t.ns.to_u64() }
+}
+
+/// One line is the answer: a terminal never says that there is no more.
+fn confirm(g: Given, what: str) needs { images.Host } fails { core.Failed, Usage } {
+    if g.on("force") { return }
+    let _ = try std.sys.Stdio.write_err_bytes("WARNING! $what\nAre you sure you want to continue? [y/N] ")
+    let answer = ""
+    while !answer.ends_with("\n") {
+        let next = core.read_up_to(0, 1)?
+        if next == "" { break }
+        answer = "$answer$next"
+    }
+    if !answer.trim().lower().starts_with("y") { fail Usage { why: "Nothing was removed" } }
+}
+
+@derive(std.Json) priv struct UseRow { Active: str, Reclaimable: str, Size: str, TotalCount: str, Type: str }
+
+/// How many there are, how many are in use, all their bytes, and the bytes a prune could free.
+priv struct Use { count: u64 = 0, active: u64 = 0, size: u64 = 0, free: u64 = 0 }
+
+fn Use.add(mut u: Use, active: bool, size: u64) {
+    u.count += 1
+    u.size += size
+    if active { u.active += 1 } else { u.free += size }
+}
+
+fn disk_use(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    sandbox.enter(p)?
+    let containers = Use {}
+    let in_use: Set<str> = Set.new()
+    for c in core.containers(p) {
+        let _ = in_use.insert(c.image_id.clone())
+        containers.add(core.alive(p, c.id), container_size(p, c))
+    }
+    let volumes = Use {}
+    let mounted = used_volumes(p)
+    for v in core.volumes(p) { volumes.add(mounted.contains(v.name), images.size_of(p.volume_data(v.name))) }
+    let cached = images.cache_size(p)
+    let rows = [use_row("Images", image_use(p, in_use)?), use_row("Containers", containers), use_row("Local Volumes", volumes)]
+    let cache = use_row("Build Cache", Use { count: cached.0, size: cached.1, free: cached.1 })
+    let out: Vec<Row> = []
+    for r in rows { out.push(Row { view: fields(r) }) }
+    out.push(Row { view: fields(cache) })
+    show_rows(out, g.last("format"), "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}", titles([("Type", "TYPE"), ("TotalCount", "TOTAL"), ("Active", "ACTIVE"), ("Size", "SIZE"), ("Reclaimable", "RECLAIMABLE")]))?
+    0
+}
+
+/// A layer that several images share counts once.
+priv fn image_use(p: core.Paths, in_use: Set<str>) -> Use needs { images.Host } fails { core.Failed } {
+    let out = Use {}
+    let kept: Set<str> = Set.new()
+    let layers: Map<str, u64> = Map.new()
+    for i in images.list(p)? {
+        let active = in_use.contains(i.id)
+        out.add(active, 0)
+        for l in i.layers {
+            layers.insert(l.clone(), images.layer_size(p, l))
+            if active { let _ = kept.insert(l.clone()) }
+        }
+    }
+    for (l, size) in layers.entries() {
+        out.size += size
+        if !kept.contains(l) { out.free += size }
+    }
+    out
+}
+
+priv fn use_row(kind: str, u: Use) -> UseRow {
+    let share = if u.size == 0 { "" } else { " (${u.free * 100 / u.size}%)" }
+    UseRow { Type: kind.clone(), TotalCount: "${u.count}", Active: "${u.active}", Size: size_text(u.size, 4), Reclaimable: "${size_text(u.free, 4)}$share" }
+}
+
+/// What a container wrote itself.
+priv fn container_size(p: core.Paths, c: core.Container) -> u64 needs { core.Host } { images.size_of("${p.container(c.id)}/upper") }
+
+priv fn used_volumes(p: core.Paths) -> Set<str> needs { core.Host } {
+    let out: Set<str> = Set.new()
+    for c in core.containers(p) { for m in c.mounts { if m.kind is .Volume { let _ = out.insert(m.source.clone()) } } }
+    out
+}

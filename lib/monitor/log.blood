@@ -1,0 +1,208 @@
+/// A container's output on disk. Each record is `<ns> <o|e> <length>\n` and then exactly the bytes the command wrote,
+/// so binary output survives and writing costs one call. Three files of 10 MB: log, log.1, log.2.
+namespace monitor
+
+const LOG_LIMIT: u64 = 10000000
+
+struct Log { dir: str, fd: i32 = -1, size: u64 = 0 }
+
+fn Log.open(dir: str) -> Log needs { core.Host } fails { core.Failed } {
+    let log = Log { dir: dir.clone() }
+    log.reopen()?
+    log.mend()
+    log
+}
+
+/// A power cut can leave half a record at the end, and what is written after it couldn't be read.
+priv fn Log.mend(mut l: Log) needs { core.Host } {
+    let old = std.bytes.Bytes.new()
+    let fd = core.open_path("${l.dir}/log", 0) ?? return
+    while core.take(fd, mut old) is .Some(_) { }
+    core.close(fd)
+    let whole: u64 = 0
+    while next_record(old, whole) is .Some(r) { whole = r.to }
+    if whole < l.size { l.cut(whole) }
+}
+
+priv fn Log.cut(mut l: Log, size: u64) needs { core.Sys } {
+    if (try core.Sys.ftruncate(l.fd, size.to_i64())) is .Ok(_) { l.size = size }
+}
+
+fn Log.reopen(mut l: Log) needs { core.Host } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        // O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC
+        l.fd = core.raise(core.ok(try core.Sys.open(core.cstr("${l.dir}/log")?, 0x80441, 0o600), "open the log")?)?
+    }
+    l.size = (try { std.sys.Fs.stat("${l.dir}/log")?.len } catch { _ => 0 })
+}
+
+fn Log.add(mut l: Log, kind: u8, data: [u8]) needs { core.Host } {
+    let record = std.bytes.Bytes.with_capacity(data.len() + 48)
+    record.push_u64(std.sys.Clock.wall().ns.to_u64())
+    record.push_byte(' ')
+    record.push_byte(kind)
+    record.push_byte(' ')
+    record.push_u64(data.len())
+    record.push_byte('\n')
+    record.push_bytes(data)
+    // A full disk must not stop the container. It just isn't logged, and neither is half of it.
+    if l.fd < 0 { let _ = try l.reopen() }
+    if l.fd < 0 { return }
+    if (try core.write_all(l.fd, record)) is .Err(_) { return l.cut(l.size) }
+    l.size += record.len()
+    if l.size > LOG_LIMIT { l.turn_over() }
+}
+
+fn Log.turn_over(mut l: Log) needs { core.Host } {
+    let _ = try std.sys.Fs.rename("${l.dir}/log.1", "${l.dir}/log.2")
+    let _ = try std.sys.Fs.rename("${l.dir}/log", "${l.dir}/log.1")
+    core.close(l.fd)
+    l.fd = -1
+    let _ = try l.reopen()
+}
+
+/// `tail` -1 means all. `since`/`until` are nanoseconds, 0 for none.
+@derive(Copy) pub struct LogOptions { follow: bool = false, tail: i64 = -1, since: u64 = 0, until: u64 = 0, timestamps: bool = false }
+
+/// The line a stream is in the middle of: whether there is one, and whether it's being shown.
+@derive(Copy) struct Line { open: bool = false, shown: bool = false }
+
+/// Walks records and shows their lines, without the first `skip`.
+struct Reader { o: LogOptions, skip: u64 = 0, seen: u64 = 0, out: Line = Line {}, err: Line = Line {} }
+
+pub fn logs(p: core.Paths, c: core.Container, o: LogOptions) needs { core.Host } fails { core.Failed } {
+    let dir = p.container(c.id)
+    // Watching starts before reading, so nothing falls between the two.
+    let changes = if o.follow { watch_folder(dir)? } else { -1 }
+    let old = std.bytes.Bytes.new()
+    for name in ["log.2", "log.1"] {
+        let fd = core.open_path("$dir/$name", 0) ?? continue
+        while core.take(fd, mut old) is .Some(_) { }
+        core.close(fd)
+    }
+    let current = core.open_path("$dir/log", 0) ?? -1
+    if current >= 0 { while core.take(current, mut old) is .Some(_) { } }
+
+    let r = Reader { o }
+    if o.tail >= 0 {
+        let counter = Reader { o }
+        counter.walk(old, false)?
+        let lines = counter.seen
+        r.skip = lines - std.num.min(lines, o.tail.to_u64())
+    }
+    let used = r.walk(old, true)?
+    old.consume(used)
+    if !o.follow { return }
+    follow_log(p, c, mut r, mut old, current, changes)?
+}
+
+fn follow_log(p: core.Paths, c: core.Container, mut r: Reader, mut rest: std.bytes.Bytes, first: i32, changes: i32) needs { core.Host } fails { core.Failed } {
+    let path = "${p.container(c.id)}/log"
+    let fd = first
+    let names = std.bytes.Bytes.new()
+    while true {
+        // Asked before reading: if the monitor was gone by then, this read gets the very end.
+        let live = alive(p, c.id)
+        if fd < 0 { fd = core.open_path(path, 0) ?? -1 }
+        if fd >= 0 { while core.take(fd, mut rest) is .Some(_) { rest.consume(r.walk(rest, true)?) } }
+        if !live { return }
+        let fds: Vec<core.PollFd> = [core.watch(changes, core.POLLIN)]
+        core.wait_any(mut fds, 500)
+        names.clear()
+        if fds[0].revents != 0 { let _ = core.take(changes, mut names) }
+        if turned_over(names) {
+            // The old file, which this descriptor still reads under its new name, to its end; then the new one.
+            if fd >= 0 {
+                while core.take(fd, mut rest) is .Some(_) { rest.consume(r.walk(rest, true)?) }
+                core.close(fd)
+            }
+            fd = -1
+        }
+    }
+}
+
+fn watch_folder(dir: str) -> i32 needs { core.Sys } fails { core.Failed } {
+    // IN_CLOEXEC | IN_NONBLOCK
+    let fd = core.ok(try core.Sys.inotify_init1(0x80800), "watch the log")?
+    provide { std.mem.Arena } {
+        // IN_MODIFY | IN_MOVED_FROM | IN_CREATE | IN_DELETE
+        let _ = core.ok(try core.Sys.inotify_add_watch(fd, core.cstr(dir)?, 0x342), "watch the log")?
+    }
+    fd
+}
+
+/// Looks for `log` being renamed among `struct inotify_event`s: 16 bytes with the mask at 4 and the name's length at 12.
+fn turned_over(events: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    while at + 16 <= events.len() {
+        let len = events.byte(at + 12).to_u64() + (events.byte(at + 13).to_u64() << 8)
+        let moved = events.byte(at + 4) & 0x40 != 0
+        if moved && len >= 4 && std.bytes.eq(events.view_range(at + 16, at + 20), std.bytes.of_str("log\0")) { return true }
+        at += 16 + len
+    }
+    false
+}
+
+struct Record { time: u64, kind: u8, from: u64, to: u64 }
+
+/// The record that starts at `at`, if all of it is there.
+fn next_record(data: std.bytes.Bytes, at: u64) -> Option<Record> {
+    let (time, i) = number_until(data, at, ' ')?
+    if i + 2 >= data.len() { return .None }
+    let kind = data.byte(i)
+    let (len, from) = number_until(data, i + 2, '\n')?
+    if from + len > data.len() { return .None }
+    .Some(Record { time, kind, from, to: from + len })
+}
+
+/// A number and where the text after `end` starts. None if anything else is there, as after a power cut.
+priv fn number_until(data: std.bytes.Bytes, at: u64, end: u8) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    for i in at..std.num.min(at + 20, data.len()) {
+        let c = data.byte(i)
+        if c == end { return .Some((n, i + 1)) }
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .None
+}
+
+/// Takes every complete record and returns how many bytes that was.
+fn Reader.walk(mut r: Reader, data: std.bytes.Bytes, print: bool) -> u64 needs { core.Sys } fails { core.Failed } {
+    let at: u64 = 0
+    while true {
+        let .Some(record) = next_record(data, at) else { return at }
+        let line = if record.kind == 'o' { r.out } else { r.err }
+        let shown = std.bytes.Bytes.new()
+        let i = record.from
+        while i < record.to {
+            let end = i
+            while end < record.to && data.byte(end) != '\n' { end += 1 }
+            let closed = end < record.to
+            if closed { end += 1 }
+            if !line.open { line.shown = r.begin(record.time, mut shown) }
+            line.open = !closed
+            if line.shown && print { shown.push_bytes(data.view_range(i, end)) }
+            i = end
+        }
+        if record.kind == 'o' { r.out = line } else { r.err = line }
+        if print && shown.len() > 0 { show(record.kind, shown)? }
+        at = record.to
+    }
+    at
+}
+
+/// Counts a line and says whether it's wanted; if so, its timestamp goes out first.
+fn Reader.begin(mut r: Reader, time: u64, mut out: std.bytes.Bytes) -> bool {
+    if time < r.o.since || (r.o.until > 0 && time > r.o.until) { return false }
+    r.seen += 1
+    if r.seen <= r.skip { return false }
+    if r.o.timestamps { out.push_str("${std.time.format_rfc3339(std.time.Timestamp { ns: time.to_i64() })} ") }
+    true
+}
+
+/// Writes to the caller's stdout or stderr.
+fn show(kind: u8, bytes: [u8]) needs { core.Sys } fails { core.Failed } {
+    let (fd, name) = if kind == 'o' { (1i32, "stdout") } else { (2i32, "stderr") }
+    let _ = core.ok(try core.write_all(fd, bytes), "write /dev/$name")?
+}

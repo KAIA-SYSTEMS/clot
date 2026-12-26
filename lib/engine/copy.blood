@@ -1,0 +1,75 @@
+/// `docker cp`. Both sides are a folder that counts as "/" and a path below it, so a link inside a container can't lead to
+/// a file of the host.
+namespace engine
+
+/// `name` is the container's, or "" for the host.
+priv struct Place { root: i32, path: str, name: str }
+
+/// Copies `outside`, a path of the host, to `inside` the container, or the other way with `out`.
+/// On the host the copy is yours unless `archive`; in the container it keeps the owner's number.
+pub fn copy(p: core.Paths, c: core.Container, inside: str, outside: str, out: bool, archive: bool) needs { images.Host } fails { core.Failed } {
+    let lock = lock_existing(p, c)?
+    // What runs doesn't need it, and could wait for it a long time.
+    if core.alive(p, c.id) { core.close(lock); lock = -1 }
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try copy_in_child(p, c, inside, outside, out, archive)) }
+    if lock >= 0 { core.close(lock) }
+    side.result()?
+}
+
+priv fn copy_in_child(p: core.Paths, c: core.Container, inside: str, outside: str, out: bool, archive: bool) needs { core.Host } fails { core.Failed } {
+    let here = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let host = Place { root: core.open_path("/", core.O_PATH | core.O_DIRECTORY)?, path: if outside.starts_with("/") { outside.clone() } else { "$here/$outside" }, name: "" }
+    let there = Place { root: sandbox.open_root(p, c, true)?, path: if inside.starts_with("/") { inside.clone() } else { "/$inside" }, name: c.name.clone() }
+    if !out { return copy_between(host, there, core.CopyRules { owner: .Some(sandbox.on_disk(c, core.Owner { uid: outer_id("uid"), gid: outer_id("gid") })) })? }
+    copy_between(there, host, core.CopyRules { owner: if archive { .None } else { .Some(core.Owner { uid: 0, gid: 0 }) } })?
+}
+
+/// The user's own number outside, where this process counts as root.
+priv fn outer_id(kind: str) -> u32 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/${kind}_map") ?? "").lines() {
+        let words: Vec<str> = [w.clone() for w in line.split(" ") if w != ""]
+        if words.len() == 3 && words[0] == "0" { return (std.text.parse_u64(words[1]) ?? 0).to_u32() }
+    }
+    0
+}
+
+/// Docker's rules: a folder goes into a target that exists and becomes one that doesn't; `folder/.` means what is in it.
+priv fn copy_between(from: Place, to: Place, rules: core.CopyRules) needs { core.Host } fails { core.Failed } {
+    let source = parts(from.path)
+    let folder = open_folder(from, source.parent)?
+    let what = core.info(folder, source.name) ?? fail missing(from, from.path)
+    let is_folder = what.kind == .Folder
+    if from.path.ends_with("/") && !is_folder { fail core.Failed { why: "not a directory: ${from.path}" } }
+
+    let target = core.open_in(to.root, to.path, core.O_PATH) ?? -1
+    let goal = parts(to.path)
+    if target >= 0 && (try core.info(target, ".")) is .Ok(_) {
+        if source.name != "." { return core.copy_tree(folder, source.name, target, source.name, rules)? }
+        let inside = core.open_in(folder, ".", core.O_DIRECTORY) ?? fail core.Failed { why: "cannot read ${from.path}" }
+        return core.copy_contents(inside, target, rules)?
+    }
+    if target >= 0 && is_folder { fail core.Failed { why: "cannot copy directory" } }
+    if target < 0 && to.path.ends_with("/") && !is_folder { fail core.Failed { why: "no such directory: ${to.path}" } }
+    core.copy_tree(folder, source.name, open_folder(to, goal.parent)?, goal.name, rules)?
+}
+
+priv struct Parts { parent: str, name: str }
+
+/// The folder and the name in it. A path that ends in `.` or `..`, or is "/", is that folder itself.
+priv fn parts(path: str) -> Parts {
+    let at = path.clone()
+    while at.len() > 1 && at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+    let slash = at.rfind("/") ?? 0
+    let name = at[slash + 1..at.len()].clone()
+    if name == "" || name == "." || name == ".." { return Parts { parent: at.clone(), name: "." } }
+    Parts { parent: at[0..slash + 1].clone(), name }
+}
+
+priv fn open_folder(at: Place, path: str) -> i32 needs { core.Sys } fails { core.Failed } {
+    core.open_in(at.root, path, core.O_PATH | core.O_DIRECTORY) ?? fail missing(at, path)
+}
+
+priv fn missing(at: Place, path: str) -> core.Failed {
+    core.Failed { why: if at.name == "" { "$path: no such file or directory" } else { "Could not find the file $path in container ${at.name}" } }
+}

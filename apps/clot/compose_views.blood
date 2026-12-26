@@ -1,0 +1,293 @@
+/// The `docker compose` commands about containers that are already there.
+namespace clot
+
+fn compose_down(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = known_project(from)?
+    sandbox.enter(p)?
+    // As in Docker, one whose profile is off stays, unless it's named.
+    let known: Vec<str> = [s.name.clone() for s in project.services if s.active || g.words.contains(s.name)]
+    let all = members(p, project, g.words, true)?
+    let gone: Vec<Member> = [m.clone() for m in all if m.oneoff || g.on("remove-orphans") || project.files.len() == 0 || known.contains(m.service)]
+    let layers = in_order(gone)
+    for i in 0..layers.len() {
+        let layer = layers[layers.len() - 1 - i].clone()
+        change_all(p, [m.clone() for m in layer if core.alive(p, m.c.id)], .Stop, g.last("timeout"))?
+        // One made with `--rm` is gone once it has stopped.
+        change_all(p, [m.clone() for m in layer if std.sys.Fs.exists("${p.container(m.c.id)}/config.json") ?? false], .Remove, "", "", g.on("volumes"))?
+    }
+    let removed = gone.len()
+    if g.words.len() == 0 {
+        for n in core.networks(p) {
+            if (n.labels.get("$LABEL.project") ?? "") != project.name || !may_remove(project, project.networks, n.name) { continue }
+            removed += 1
+            if (try net.remove(p, n.name)) is .Err(e) { tell(" Network ${n.name} Resource is still in use: ${e.why}") } else { tell(" Network ${n.name} Removed") }
+        }
+        for v in core.volumes(p) {
+            if !g.on("volumes") || (v.labels.get("$LABEL.project") ?? "") != project.name || !may_remove(project, project.volumes, v.name) { continue }
+            removed += 1
+            if (try engine.volume_remove(p, v.name, true)) is .Err(e) { tell(" Volume ${v.name} Resource is still in use: ${e.why}") } else { tell(" Volume ${v.name} Removed") }
+        }
+    }
+    for s in project.services {
+        // "local" are the images without a name of their own.
+        let own = s.draft.image == "${project.name}-${s.name}"
+        if !(g.last("rmi") == "all" || (g.last("rmi") == "local" && own)) || (g.words.len() > 0 && !g.words.contains(s.name)) { continue }
+        if (try images.remove(p, s.draft.image, false)) is .Ok(_) { tell(" Image ${s.draft.image} Removed") }
+    }
+    if removed == 0 { tell("Warning: No resource found to remove for project \"${project.name}\".") }
+    0
+}
+
+/// The files, if there are any, say which networks and volumes are the project's own. The label may be from an older version of them.
+priv fn may_remove(project: compose.Project, own: Vec<compose.Resource>, name: str) -> bool {
+    project.files.len() == 0 || own.any({ (r: compose.Resource) -> bool => r.name == name && !r.external })
+}
+
+fn compose_change(p: core.Paths, from: compose.Source, g: Given, verb: str) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = known_project(from)?
+    sandbox.enter(p)?
+    let all = members(p, project, g.words, verb == "rm")?
+    if all.len() == 0 && verb == "start" { fail core.Failed { why: "no container found for project \"${project.name}\": not found" } }
+    let running: Vec<Member> = [m.clone() for m in all if core.alive(p, m.c.id)]
+    let stopped: Vec<Member> = [m.clone() for m in all if !core.alive(p, m.c.id)]
+    match verb {
+        "start" => for layer in in_order(stopped) { change_all(p, layer, .Start)? },
+        "stop" => stop_layers(p, running, g.last("timeout"))?,
+        "restart" => for layer in in_order(all) { change_all(p, layer, .Restart, g.last("timeout"))? },
+        "kill" => change_all(p, running, .Kill, "", g.last("signal"))?,
+        "pause" => change_all(p, running, .Pause)?,
+        "unpause" => change_all(p, running, .Unpause)?,
+        _ => {
+            let stop = g.on("stop")
+            if stop { stop_layers(p, running, g.last("timeout"))? }
+            let old = if stop { all } else { stopped }
+            if old.len() == 0 { tell("No stopped containers"); return 0 }
+            let names = std.text.join([m.c.name.clone() for m in old], ", ")
+            if g.on("force") { say("Going to remove $names") }
+            confirm(g, "Going to remove $names")?
+            // Someone may have started one while the question stood there.
+            change_all(p, old, .Discard, "", "", g.on("volumes"))?
+        },
+    }
+    0
+}
+
+/// Those that depend on others stop before them.
+priv fn stop_layers(p: core.Paths, all: Vec<Member>, timeout: str) needs { images.Host } fails { core.Failed } {
+    let layers = in_order(all)
+    for i in 0..layers.len() { change_all(p, layers[layers.len() - 1 - i], .Stop, timeout)? }
+}
+
+@derive(std.Json) priv struct Publisher { URL: str, TargetPort: u64, PublishedPort: u64, Protocol: str }
+
+@derive(std.Json) priv struct ComposeRow {
+    Command: str
+    CreatedAt: str
+    ExitCode: i32
+    Health: str
+    ID: str
+    Image: str
+    Labels: str
+    LocalVolumes: str
+    Mounts: str
+    Name: str
+    Names: str
+    Networks: str
+    Ports: str
+    Project: str
+    Publishers: Vec<Publisher>
+    RunningFor: str
+    Service: str
+    Size: str
+    State: str
+    Status: str
+}
+
+fn compose_ps(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = known_project(from)?
+    let states = g.all("status")
+    states.append_move(filter_values(g.all("filter"), "status"))
+    let rows: Vec<Row> = []
+    let seen: Vec<str> = []
+    for m in members(p, project, g.words)? {
+        let s = monitor.state(p, m.c.id) ?? continue
+        let wanted = if states.len() > 0 { states.contains(tmpl.status_word(s.status)) } else { g.on("all") || is_up(s) }
+        if !wanted { continue }
+        if g.on("services") { if !seen.contains(m.service) { seen.push(m.service.clone()); say(m.service) }; continue }
+        if g.on("quiet") { say(m.c.id); continue }
+        let r = container_row(m.c, s, !g.on("no-trunc"))
+        rows.push(Row { labels: m.c.labels.clone(), view: fields(ComposeRow {
+            Command: r.Command, CreatedAt: r.CreatedAt, ExitCode: s.exit_code, Health: if s.health is .None { "" } else { tmpl.health_word(s.health) }, ID: r.ID, Image: r.Image,
+            Labels: r.Labels, LocalVolumes: r.LocalVolumes, Mounts: r.Mounts, Name: m.c.name.clone(), Names: r.Names, Networks: r.Networks, Ports: r.Ports, Project: project.name.clone(),
+            Publishers: [Publisher { URL: b.host_ip.clone(), TargetPort: b.container_port, PublishedPort: b.host_port, Protocol: b.protocol.clone() } for b in tmpl.both_families(s.ports)],
+            RunningFor: r.RunningFor, Service: m.service.clone(), Size: r.Size, State: r.State, Status: r.Status,
+        }) })
+    }
+    if g.on("services") || g.on("quiet") { return 0 }
+    show_rows(rows, g.last("format"), "{{.Name}}\t{{.Image}}\t{{.Command}}\t{{.Service}}\t{{.RunningFor}}\t{{.Status}}\t{{.Ports}}", titles([
+        ("ID", "CONTAINER ID"), ("Name", "NAME"), ("Names", "NAMES"), ("Image", "IMAGE"), ("Command", "COMMAND"), ("Service", "SERVICE"), ("RunningFor", "CREATED"), ("CreatedAt", "CREATED AT"),
+        ("Status", "STATUS"), ("State", "STATE"), ("Health", "HEALTH"), ("ExitCode", "EXIT CODE"), ("Ports", "PORTS"), ("Project", "PROJECT"), ("Labels", "LABELS"),
+        ("Mounts", "MOUNTS"), ("LocalVolumes", "LOCAL VOLUMES"), ("Networks", "NETWORKS"), ("Size", "SIZE"),
+    ]))?
+    0
+}
+
+fn compose_logs(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let project = known_project(from)?
+    let tail = g.last("tail")
+    let count: i64 = if tail == "" || tail == "all" { -1 } else { std.text.parse_i64(tail) ?? -1 }
+    let o = monitor.LogOptions { follow: g.on("follow"), tail: count, since: moment(g.last("since"))?, until: moment(g.last("until"))?, timestamps: g.on("timestamps") }
+    let shown: Vec<Member> = [m.clone() for m in members(p, project, g.words)? if !g.has("index") || g.last("index") == "${m.number}"]
+    if show_logs(p, project, shown, o, !g.on("no-log-prefix"), false)? { 130 } else { 0 }
+}
+
+/// "db-1" for "myproject-db-1".
+fn short_name(project: compose.Project, c: core.Container) -> str { std.text.strip_prefix(c.name, "${project.name}-") ?? c.name.clone() }
+
+/// Shows the output of several containers, each line after its container's name. With `catch_stop`, Ctrl-C ends this and
+/// returns true instead of ending the program.
+fn show_logs(p: core.Paths, project: compose.Project, shown: Vec<Member>, o: monitor.LogOptions, prefix: bool, catch_stop: bool) -> bool needs { images.Host } fails { core.Failed } {
+    let widest: u64 = 0
+    for m in shown { widest = std.num.max(widest, short_name(project, m.c).len()) }
+    let readers: Vec<i32> = []
+    let pids: Vec<i32> = []
+    for m in shown {
+        let ends = core.pipe()?
+        let pid = core.ok(try core.Sys.fork(), "fork")?
+        if pid == 0 {
+            for fd in [1i32, 2] { let _ = try core.Sys.dup2(ends.b, fd) }
+            for fd in readers { core.close(fd) }
+            let _ = try monitor.logs(p, m.c, o)
+            core.Sys.exit_now(0)
+        }
+        core.close(ends.b)
+        readers.push(ends.a)
+        pids.push(pid)
+    }
+    let caught = if catch_stop { core.signals([2i32, 15])? } else { -1 }
+    let rest: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in shown]
+    let open = readers.len()
+    let stopped = false
+    while open > 0 && !stopped {
+        let fds = [core.watch(fd, core.POLLIN) for fd in readers]
+        fds.push(core.watch(caught, core.POLLIN))
+        core.wait_any(mut fds, -1)
+        for i in 0..readers.len() {
+            if readers[i] < 0 || fds[i].revents == 0 { continue }
+            let ended = core.take(readers[i], mut rest[i]) is .None
+            let start = if prefix { "${short_name(project, shown[i].c)}${" ".repeat(widest - short_name(project, shown[i].c).len())}  | " } else { "" }
+            show_lines(mut rest[i], start, ended)
+            if ended { core.close(readers[i]); readers[i] = -1; open -= 1 }
+        }
+        stopped = fds[readers.len()].revents != 0 && core.next_signal(caught) != 0
+    }
+    for fd in readers { if fd >= 0 { core.close(fd) } }
+    for pid in pids {
+        if stopped { let _ = try core.Sys.kill(pid, 15) }
+        let _ = try core.wait_for(pid)
+    }
+    if catch_stop { core.unblock_signals() }
+    stopped
+}
+
+/// Writes the whole lines, and with `ended` also what is left.
+priv fn show_lines(mut data: std.bytes.Bytes, start: str, ended: bool) needs { core.Host } {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..data.len() {
+        if data.byte(i) != '\n' { continue }
+        out.push_str(start)
+        out.push_bytes(data.view_of()[from..i + 1])
+        from = i + 1
+    }
+    if ended && from < data.len() {
+        out.push_str(start)
+        out.push_bytes(data.view_of()[from..data.len()])
+        out.push_byte('\n')
+        from = data.len()
+    }
+    data.consume(from)
+    let _ = try core.write_all(1, out)
+}
+
+fn compose_exec(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(2)?
+    let c = one_member(p, known_project(from)?, g.words[0], g.last("index"))?
+    let words: Vec<str> = ["exec"]
+    // A terminal on both sides, unless told otherwise; input always.
+    if !g.on("no-tty") && !g.on("detach") && is_terminal(0) && is_terminal(1) { words.push("--tty") }
+    if g.last("interactive") != "false" && !g.on("detach") { words.push("--interactive") }
+    for name in ["detach", "privileged"] { if g.on(name) { words.push("--$name") } }
+    for name in ["env", "user", "workdir"] { for value in g.all(name) { words.push("--$name=$value") } }
+    words.push(c.id.clone())
+    words.append_move(g.words.slice(1, g.words.len()))
+    verbs(p, words)? ?? 0
+}
+
+fn compose_port(p: core.Paths, from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(2)?
+    let c = one_member(p, known_project(from)?, g.words[0], g.last("index"))?
+    let protocol = if g.has("protocol") { g.last("protocol") } else { "tcp" }
+    for b in monitor.state(p, c.id)?.ports {
+        if "${b.container_port}" != g.words[1] || b.protocol != protocol { continue }
+        say("${if b.host_ip == "" { "0.0.0.0" } else { b.host_ip.clone() }}:${b.host_port}")
+        return 0
+    }
+    fail core.Failed { why: "no port ${g.words[1]}/$protocol for container ${c.name}" }
+}
+
+fn compose_config(from: compose.Source, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    if g.last("format") == "json" { fail Usage { why: "compose config --format json isn't supported by clot" } }
+    let project = load_project(from)?
+    let services = project.chosen(g.words, true)?
+    if g.on("quiet") { return 0 }
+    if g.on("services") { for s in services { say(s.name) }; return 0 }
+    if g.on("images") { for s in services { say(s.draft.image) }; return 0 }
+    if g.on("volumes") { for v in project.volumes { say(v.key) }; return 0 }
+    if g.on("networks") { for n in project.networks { say(n.key) }; return 0 }
+    if g.on("profiles") {
+        let all: Set<str> = Set.new()
+        for s in project.services { for name in s.profiles { let _ = all.insert(name.clone()) } }
+        for name in all.items_view() { say(name) }
+        return 0
+    }
+    if g.has("hash") { for s in services { if g.last("hash") == "*" || g.last("hash").split(",").contains(s.name) { say("${s.name} ${s.hash()}") } }; return 0 }
+    if g.has("output") {
+        if (try std.sys.Fs.write_atomic(g.last("output"), std.bytes.of_str(project.text))) is .Err(_) { fail core.Failed { why: "can't write ${g.last("output")}" } }
+        return 0
+    }
+    say(project.text.trim_end())
+    0
+}
+
+@derive(std.Json) priv struct ProjectRow { Name: str, Status: str, ConfigFiles: str }
+
+fn compose_ls(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let names: Vec<str> = []
+    let all = core.containers(p)
+    for c in all { let name = label(c, "project"); if name != "" && !names.contains(name) { names.push(name) } }
+    names.sort()
+    let rows: Vec<Row> = []
+    for name in names {
+        if !name_fits(filter_values(g.all("filter"), "name").get(0) ?? "", name) { continue }
+        let counts: Map<str, u64> = Map.new()
+        let files = ""
+        for c in all {
+            if label(c, "project") != name { continue }
+            let s = monitor.state(p, c.id) ?? continue
+            if !g.on("all") && !is_up(s) { continue }
+            let word = tmpl.status_word(s.status)
+            counts.insert(word.clone(), (counts.get(word) ?? 0) + 1)
+            files = label(c, "project.config_files")
+        }
+        if counts.len() == 0 { continue }
+        if g.on("quiet") { say(name); continue }
+        let states: Vec<str> = ["$word($n)" for (word, n) in counts.entries()]
+        states.sort()
+        rows.push(Row { view: fields(ProjectRow { Name: name.clone(), Status: std.text.join(states, ", "), ConfigFiles: files }) })
+    }
+    if g.on("quiet") { return 0 }
+    if g.last("format") == "json" { say("[${std.text.join([r.view.encode() for r in rows], ",")}]"); return 0 }
+    show_rows(rows, "", "{{.Name}}\t{{.Status}}\t{{.ConfigFiles}}", titles([("Name", "NAME"), ("Status", "STATUS"), ("ConfigFiles", "CONFIG FILES")]))?
+    0
+}

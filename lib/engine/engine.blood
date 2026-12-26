@@ -1,0 +1,245 @@
+namespace engine
+
+/// Turns a draft into a stored container. The draft has empty `id`, `image_id`, `root` and `created`.
+/// Empty `name` gets a generated one. Empty `entrypoint`, `cmd`, `cwd`, `user`, `stop_signal` and
+/// `health` come from the image; image env and labels are merged under the draft's. A set entrypoint
+/// drops the image's cmd, and [""] is `--entrypoint ""`: none at all. Volumes are created; networks must exist.
+pub fn create(p: core.Paths, move draft: core.Container, pull: images.Pull) -> core.Container needs { images.Host } fails { core.Failed } {
+    if draft.name != "" { check_name(draft.name)? }
+    monitor.tidy(p)
+    let held = images.hold(p)?
+    defer core.close(held)
+    let image = images.get(p, draft.image, pull, false)?
+    let c = draft
+    c.id = core.new_id()?
+    c.created = std.sys.Clock.wall().ns.to_u64()
+    c.image_id = image.id.clone()
+    c.root = images.root_for(p, image, c.keep_id)?
+    use_image(mut c, image)?
+    use_network(p, mut c)?
+    if c.hostname == "" { c.hostname = if c.network_mode == "host" { host_name() } else { core.short(c.id) } }
+    let lock = own_folder(p, c.id)?
+    defer core.close(lock)
+    if (try store(p, mut c, image)) is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(p.container(c.id))
+        fail e.clone()
+    }
+    c
+}
+
+/// Makes the container's folder and holds its lock. `monitor.tidy` deletes a folder without `config.json` that nobody holds,
+/// which can hit one this young.
+priv fn own_folder(p: core.Paths, id: str) -> i32 needs { core.Host } fails { core.Failed } {
+    loop {
+        core.make_dir(p.container(id))?
+        let lock = core.lock_container(p, id)?
+        if std.sys.Fs.exists("${p.container(id)}/lock") ?? false { return lock }
+        core.close(lock)
+    }
+}
+
+priv fn store(p: core.Paths, mut c: core.Container, image: images.Image) needs { core.Host } fails { core.Failed } {
+    for m in c.mounts { if m.make_source && !(std.sys.Fs.exists(m.source) ?? true) { core.make_dir(m.source)? } }
+    let lock = core.lock_volumes(p, true)?
+    defer core.close(lock)
+    let made = add_volumes(mut c, image)?
+    let done = try { make_volumes(p, c)?; claim(p, mut c)? }
+    if done is .Err(_) { for name in made { let _ = try std.sys.Fs.remove_tree(p.volume(name)) } }
+    done?
+}
+
+/// What the image says, where the user said nothing.
+priv fn use_image(mut c: core.Container, image: images.Image) fails { core.Failed } {
+    if c.entrypoint.len() == 0 {
+        c.entrypoint = image.entrypoint.clone()
+        if c.cmd.len() == 0 { c.cmd = image.cmd.clone() }
+    } else if c.entrypoint.len() == 1 && c.entrypoint[0] == "" {
+        c.entrypoint = []
+    }
+    if c.entrypoint.len() + c.cmd.len() == 0 { fail core.Failed { why: "no command specified", code: 125 } }
+    if c.cwd == "" { c.cwd = image.cwd.clone() }
+    if c.user == "" { c.user = image.user.clone() }
+    if c.stop_signal == "" { c.stop_signal = image.stop_signal.clone() }
+    if c.stop_signal == "" { c.stop_signal = "SIGTERM" }
+    c.health = health(c.health, image.health)
+
+    // Given twice, the last one counts. Docker's order: the user's own first.
+    let env: Vec<str> = []
+    for i in 0..c.env.len() { if !sets(c.env.slice(i + 1, c.env.len()), name_of(c.env[i])) { env.push(c.env[i].clone()) } }
+    for e in image.env { if !sets(env, name_of(e)) { env.push(e.clone()) } }
+    c.env = env
+    for key in image.labels.keys() { if !c.labels.contains(key) { c.labels.insert(key.clone(), image.labels.get(key) ?? "") } }
+    for port in image.exposed { if !c.exposed.contains(port) { c.exposed.push(port.clone()) } }
+    if c.publish_all {
+        for e in c.exposed {
+            let (number, protocol) = (e.split("/")[0].clone(), e.split("/").get(1) ?? "tcp")
+            c.ports.push(core.Port { container_port: std.text.parse_u64(number) ?? continue, protocol })
+        }
+    }
+    for port in c.ports {
+        let text = "${port.container_port}/${port.protocol}"
+        if !c.exposed.contains(text) { c.exposed.push(text) }
+    }
+}
+
+/// Without a probe of their own, a user's times change the image's check.
+priv fn health(own: Option<core.Healthcheck>, image: Option<core.Healthcheck>) -> Option<core.Healthcheck> {
+    let h = own.clone() ?? return image.clone()
+    if h.probe.len() > 0 { return if h.probe[0] == "NONE" { .None } else { .Some(h) } }
+    let theirs = image ?? return .None
+    let usual = core.Healthcheck { probe: [] }
+    .Some(core.Healthcheck {
+        probe: theirs.probe.clone(),
+        interval: if h.interval == usual.interval { theirs.interval } else { h.interval },
+        timeout: if h.timeout == usual.timeout { theirs.timeout } else { h.timeout },
+        start_period: if h.start_period == usual.start_period { theirs.start_period } else { h.start_period },
+        start_interval: if h.start_interval == usual.start_interval { theirs.start_interval } else { h.start_interval },
+        retries: if h.retries == usual.retries { theirs.retries } else { h.retries },
+    })
+}
+
+priv fn name_of(item: str) -> str { (try { item.split_once("=")?.before.clone() } catch { _ => item.clone() }) }
+priv fn sets(env: Vec<str>, name: str) -> bool {
+    for e in env { if name_of(e) == name { return true } }
+    false
+}
+
+priv fn use_network(p: core.Paths, mut c: core.Container) needs { core.Host } fails { core.Failed } {
+    let shared = std.text.strip_prefix(c.network_mode, "container:") ?? ""
+    if shared != "" {
+        let other = core.find_container(p, shared)?
+        c.network_mode = "container:${other.id}"
+        c.hostname = other.hostname.clone()
+        return
+    }
+    if c.network_mode == "host" || c.network_mode == "none" { return }
+    if c.network_mode != "bridge" { fail core.Failed { why: "network ${c.network_mode} not found", code: 125 } }
+    if c.networks.len() == 0 { c.networks = [core.Attachment { network: "bridge" }] }
+    // By name from here on: an id is as good on the command line.
+    for a in mut c.networks { a.network = (net.find(p, a.network) ?? fail core.Failed { why: "failed to set up container networking: network ${a.network} not found", code: 125 }).name.clone() }
+}
+
+priv fn host_name() -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "localhost").trim().clone() }
+
+/// Gives the container its name and stores it. `config.json` comes last: with it the container exists.
+priv fn claim(p: core.Paths, mut c: core.Container) needs { core.Host } fails { core.Failed } {
+    let lock = core.lock_names(p)?
+    defer core.close(lock)
+    if c.name == "" {
+        c.name = random_name()?
+        while owner(p, c.name) != "" { c.name = random_name(true)? }
+    }
+    refuse_taken(p, c.name)?
+    core.save_state(p, c.id, core.State {})?
+    write_name(p, c.name, c.id)?
+    core.save_container(p, c)?
+}
+
+priv fn refuse_taken(p: core.Paths, name: str) needs { core.Host } fails { core.Failed } {
+    let id = owner(p, name)
+    if id == "" { return }
+    fail core.Failed { why: "Conflict. The container name \"/$name\" is already in use by container \"$id\". You have to remove (or rename) that container to be able to reuse that name.", code: 125 }
+}
+
+/// The id behind a name, or "" if nobody has it. The container has to agree: a rename may have been cut off halfway.
+priv fn owner(p: core.Paths, name: str) -> str needs { std.sys.Fs } {
+    let id = std.sys.Fs.read_text("${p.root}/names/$name") ?? return ""
+    let c = core.load_container(p, id) ?? return ""
+    if c.name == name { id } else { "" }
+}
+
+priv fn write_name(p: core.Paths, name: str, id: str) needs { std.sys.Fs } fails { core.Failed } {
+    try { std.sys.Fs.write_atomic("${p.root}/names/$name", std.bytes.of_str(id))? } catch { _ => fail core.Failed { why: "cannot write the name $name", code: 125 } }
+}
+
+/// Docker's rule for containers and volumes alike. It becomes a file name.
+priv fn plain_name(name: str) -> bool {
+    if name.len() < 2 || name.len() > 250 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && (i == 0 || (b != '_' && b != '.' && b != '-')) { return false }
+    }
+    true
+}
+
+priv fn check_name(name: str) fails { core.Failed } {
+    if !plain_name(name) { fail core.Failed { why: "invalid container name ($name): only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed", code: 125 } }
+}
+
+/// Free when it already runs.
+pub fn start(p: core.Paths, c: core.Container) needs { images.Host } fails { core.Failed } {
+    let lock = lock_existing(p, c)?
+    defer core.close(lock)
+    if core.alive(p, c.id) { return }
+    monitor.launch(p, core.load_container(p, c.id)?)?
+}
+
+/// Whether a container that isn't running should be, going by its restart policy and how it ended. For after a reboot.
+pub fn comes_back(p: core.Paths, c: core.Container) -> bool needs { core.Host } {
+    if core.alive(p, c.id) { return false }
+    let s = monitor.state(p, c.id) ?? return false
+    if s.status == .Created { return false }
+    match c.restart.policy {
+        .No => false,
+        .Always => true,
+        .UnlessStopped => !s.stop_requested,
+        .OnFailure => !s.stop_requested && s.exit_code != 0,
+    }
+}
+
+/// Starts a created container with the caller's stdio connected, and returns its exit code.
+pub fn run(p: core.Paths, c: core.Container, stdin: bool, sig_proxy: bool) -> i32 needs { images.Host } fails { core.Failed } {
+    let lock = lock_existing(p, c)?
+    if core.alive(p, c.id) {
+        core.close(lock)
+        return monitor.attach(p, c, stdin, sig_proxy)?
+    }
+    monitor.run(p, c, stdin, sig_proxy, lock)?
+}
+
+pub fn restart(p: core.Paths, c: core.Container, timeout: u64) needs { images.Host } fails { core.Failed } {
+    monitor.stop(p, c, timeout)?
+    start(p, c)?
+}
+
+pub fn rename(p: core.Paths, c: core.Container, name: str) needs { images.Host } fails { core.Failed } {
+    check_name(name)?
+    let lock = lock_existing(p, c)?
+    defer core.close(lock)
+    let all = core.lock_names(p)?
+    defer core.close(all)
+    refuse_taken(p, name)?
+    let now = core.load_container(p, c.id)?
+    let old = now.name.clone()
+    write_name(p, name, c.id)?
+    now.name = name.clone()
+    core.save_container(p, now)?
+    let _ = try std.sys.Fs.remove("${p.root}/names/$old")
+}
+
+/// `volumes` also deletes the container's anonymous volumes; `timeout` is what `force` gives it to end by itself. Someone else having removed it already is fine.
+pub fn remove(p: core.Paths, c: core.Container, force: bool, volumes: bool, timeout: u64 = 0) needs { images.Host } fails { core.Failed } {
+    while exists(p, c.id) {
+        let lock = lock_existing(p, c) ?? return
+        if !core.alive(p, c.id) {
+            defer core.close(lock)
+            return monitor.destroy(p, core.load_container(p, c.id)?, volumes)?
+        }
+        core.close(lock)
+        if !force {
+            fail core.Failed { why: "cannot remove container \"${c.name}\": container is running: stop the container before removing or force remove" }
+        }
+        // `stop` rather than `kill`: it also ends a restart policy, and waits. The lock is free meanwhile, so look again.
+        monitor.stop(p, c, timeout)?
+    }
+}
+
+priv fn exists(p: core.Paths, id: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("${p.container(id)}/config.json") ?? false }
+
+/// The lock of a container that is still there once it's held.
+priv fn lock_existing(p: core.Paths, c: core.Container) -> i32 needs { core.Host } fails { core.Failed } {
+    let lock = core.lock_container(p, c.id) ?? fail core.Failed { why: "No such container: ${c.name}" }
+    if exists(p, c.id) { return lock }
+    core.close(lock)
+    fail core.Failed { why: "No such container: ${c.name}" }
+}

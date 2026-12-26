@@ -1,0 +1,160 @@
+/// The holder: a sleeping process that keeps the engine's user, mount and network namespaces alive.
+namespace sandbox
+
+priv const NEWNS: u64 = 0x20000
+priv const NEWUSER: u64 = 0x10000000
+priv const NEWNET: u64 = 0x40000000
+
+/// Moves this process into the engine's shared user and mount namespaces, where it is root over the
+/// user's subordinate ids. Starts the holder process if there is none. Calling it twice is free.
+/// The working directory is kept, since joining a mount namespace resets it. The network namespace stays the host's.
+/// The process must have one thread.
+pub fn enter(p: core.Paths) needs { core.Host } fails { core.Failed } {
+    let pid = holder(p)?
+    let theirs = std.sys.Fs.read_link("/proc/$pid/ns/user") ?? ""
+    let mine = std.sys.Fs.read_link("/proc/self/ns/user") ?? ""
+    if theirs != "" && theirs == mine { return }
+
+    let cwd = core.open_path(".", core.O_PATH) ?? -1
+    let user = core.open_path("/proc/$pid/ns/user", 0)?
+    let mounts = core.open_path("/proc/$pid/ns/mnt", 0)?
+    let _ = core.ok(try core.Sys.setns(user, NEWUSER.to_i32()), "join the engine's user namespace")?
+    let _ = core.ok(try core.Sys.setns(mounts, NEWNS.to_i32()), "join the engine's mount namespace")?
+    core.close(user)
+    core.close(mounts)
+    if cwd >= 0 {
+        // By path, so that `..` works from here on; by descriptor if the path is gone.
+        let path = std.sys.Fs.read_link("/proc/self/fd/$cwd") ?? "/"
+        provide { std.mem.Arena } { let _ = try core.Sys.chdir(core.cstr(path)?) }
+        core.close(cwd)
+    }
+}
+
+/// Host pid of the holder, whose namespaces every container and network lives under. Starts it if needed.
+pub fn holder(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
+    let running = recorded(p)
+    if running > 0 { return running }
+    core.make_dir(p.root)?
+    core.make_dir(p.run)?
+    // The settings of containers are in there, and passwords with them.
+    provide { std.mem.Arena } { for dir in ["${p.root}", "${p.run}"] { let _ = core.ok(try core.Sys.chmod(core.cstr(dir)?, 0o700), "close $dir to others")? } }
+    let lock = core.lock("${p.run}/holder.lock")?
+    defer core.close(lock)
+    let first = recorded(p)
+    if first > 0 { return first }
+    start_holder(p)?
+}
+
+/// The holder's pid if it still runs. The start time tells it from a later process with the same number.
+priv fn recorded(p: core.Paths) -> i32 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${p.run}/holder") ?? return 0
+    let parts = text.split_once(" ") ?? return 0
+    let pid = std.text.parse_i64(parts.before) ?? return 0
+    if core.start_time(pid.to_i32()) == parts.after { pid.to_i32() } else { 0 }
+}
+
+priv fn start_holder(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
+    let up = core.pipe()?
+    let down = core.pipe()?
+    let child = core.ok(try core.Sys.fork(), "start the holder")?
+    if child == 0 {
+        core.close(up.a)
+        core.close(down.b)
+        let failed = try hold(up.b, down.a)
+        if failed is .Err(e) { let _ = try core.write_all(up.b, std.bytes.of_str(e.why)) }
+        core.Sys.exit_now(1)
+    }
+    core.close(up.b)
+    core.close(down.a)
+    let done = try introduce(p, child, up.a, down.b)
+    core.close(up.a)
+    core.close(down.b)
+    if done is .Err(e) {
+        let _ = try core.Sys.kill(child, 9)
+        let _ = try core.wait_for(child)
+        fail core.Failed { why: "cannot start the engine: ${e.why}", code: 125 }
+    }
+    child
+}
+
+/// The starter's half: ids can only be mapped from outside, by the setuid helpers.
+priv fn introduce(p: core.Paths, child: i32, from: i32, to: i32) needs { core.Host } fails { core.Failed } {
+    expect(from, "u")?
+    map_ids(child)?
+    make_scope(child)?
+    let _ = core.ok(try core.write_all(to, std.bytes.of_str("m")), "talk to the holder")?
+    expect(from, "r")?
+    let record = "$child ${core.start_time(child)}"
+    try { std.sys.Fs.write("${p.run}/holder", std.bytes.of_str(record))? } catch {
+        _ => fail core.Failed { why: "cannot write ${p.run}/holder", code: 125 },
+    }
+}
+
+priv fn expect(fd: i32, word: str) needs { core.Sys } fails { core.Failed } {
+    let got = core.read_up_to(fd, 1)?
+    if got == word { return }
+    fail core.Failed { why: "$got${core.read_up_to(fd, 4096)?}", code: 125 }
+}
+
+/// The holder's half. Returns only by failing.
+priv fn hold(up: i32, down: i32) needs { core.Host } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.setsid(), "setsid")?
+    let _ = core.ok(try core.Sys.unshare((NEWUSER | NEWNS | NEWNET).to_i32()), "create a user namespace")?
+    let _ = core.ok(try core.write_all(up, std.bytes.of_str("u")), "talk to the starter")?
+    expect(down, "m")?
+    let _ = core.ok(try core.Sys.setgid(0), "become root of the namespace")?
+    let _ = core.ok(try core.Sys.setuid(0), "become root of the namespace")?
+    // Slave: disks the host mounts later show up here, and nothing here shows up on the host.
+    mount("none", "/", "", 0x84000, "")?
+    loopback_up()?
+    core.be_called("clot-holder")?
+    provide { std.mem.Arena } { let _ = core.ok(try core.Sys.chdir(c"/"), "chdir /")? }
+    let null = core.open_path("/dev/null", 2)?
+    for fd in [0i32, 1, 2] { let _ = core.ok(try core.Sys.dup2(null, fd), "close the terminal")? }
+    let _ = core.ok(try core.write_all(up, std.bytes.of_str("r")), "talk to the starter")?
+    // Whoever started the engine may be waiting for its own pipes to close.
+    let _ = core.ok(try core.Sys.close_range(436, 3, 0xFFFFFFFF, 0), "close files")?
+    while true { std.sys.Clock.sleep(std.time.seconds(86400)) }
+}
+
+/// 0 is the user; 1 and up are the user's range in /etc/subuid and /etc/subgid.
+priv fn map_ids(pid: i32) needs { core.Host } fails { core.Failed } {
+    map_kind("newuidmap", "/etc/subuid", pid, core.Sys.getuid())?
+    map_kind("newgidmap", "/etc/subgid", pid, core.Sys.getgid())?
+}
+
+priv fn map_kind(tool: str, file: str, pid: i32, id: u32) needs { core.Host } fails { core.Failed } {
+    let range = id_range(file)?
+    let cmd = std.sys.command(tool)
+    cmd.args = ["$pid", "0", "$id", "1", "1", range.0.clone(), range.1.clone()]
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { .. } => fail core.Failed { why: "$tool refused the range in $file", code: 125 },
+        std.sys.IoError { .. } => fail core.Failed { why: "$tool isn't installed (package shadow or uidmap)", code: 125 },
+    }
+}
+
+priv fn id_range(file: str) -> (str, str) needs { core.Host } fails { core.Failed } {
+    let uid = core.Sys.getuid()
+    let name = std.sys.Env.var("USER") ?? ""
+    let passwd = std.sys.Fs.read_text("/etc/passwd") ?? ""
+    for line in passwd.split("\n") {
+        let f: Vec<str> = [x.clone() for x in line.split(":")]
+        if f.len() > 2 && f[2] == "$uid" { name = f[0].clone() }
+    }
+    let text = std.sys.Fs.read_text(file) ?? ""
+    for line in text.split("\n") {
+        let f: Vec<str> = [x.clone() for x in line.split(":")]
+        if f.len() == 3 && (f[0] == name || f[0] == "$uid") { return (f[1].clone(), f[2].clone()) }
+    }
+    fail core.Failed { why: "$file has no range for $name", code: 125 }
+}
+
+priv fn loopback_up() needs { core.Sys } fails { core.Failed } {
+    // IFF_UP
+    let req = core.IfReq { name: [0; 16], flags: 1, rest: [0; 22] }
+    req.name[0] = 'l'
+    req.name[1] = 'o'
+    let fd = core.ok(try core.Sys.socket(2, 0x80002, 0), "socket")?
+    defer core.close(fd)
+    let _ = core.ok(try core.Sys.ioctl_ifreq(fd, 0x8914, mut req), "bring up lo")?
+}

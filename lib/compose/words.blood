@@ -1,0 +1,38 @@
+namespace compose
+
+/// Splits a command the way a shell does, without running anything: `sh -c "a b"` is three words.
+pub fn split_words(text: str) -> Vec<str> fails { core.Failed } {
+    let out: Vec<str> = []
+    // Bytes, because a letter such as ã is two of them.
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if quote != 0 {
+            if b == quote { quote = 0; continue }
+            if b == '\\' && quote == '"' && at < text.len() && (text.byte(at) == '"' || text.byte(at) == '\\') {
+                word.push_byte(text.byte(at))
+                at += 1
+                continue
+            }
+            word.push_byte(b)
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\n' {
+            if started { out.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+            started = false
+            continue
+        }
+        started = true
+        if b == '"' || b == '\'' { quote = b; continue }
+        if b == '\\' && at < text.len() { word.push_byte(text.byte(at)); at += 1; continue }
+        word.push_byte(b)
+    }
+    if quote != 0 { fail core.Failed { why: "invalid command line string: $text" } }
+    if started { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}

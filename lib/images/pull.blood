@@ -1,0 +1,334 @@
+/// Downloads images. Each layer is fetched, checked and unpacked in one go by a process of its own.
+namespace images
+
+priv const STEP: u64 = 1048576
+priv const AT_ONCE: u64 = 8
+
+/// One layer: its digests packed and unpacked. With a `file` that is where it is, and the store doesn't keep it packed.
+struct Layer { digest: str, diff: str, media: str, size: u64, file: str = "" }
+
+/// The machine's own architecture, in Docker's words.
+fn architecture() -> str { if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" } }
+
+/// Splits a name into what records are filed under and what to ask the registry for.
+struct Name { full: str, host: str, repo: str, reference: str }
+
+fn read_name(given: str) -> Name fails { core.Failed } {
+    let at = try given.split_once("@")
+    let plain = if at is .Ok(pair) { pair.before.clone() } else { given.clone() }
+    let full = bpack.image_name(plain) ?? fail core.Failed { why: "invalid reference format: $given", code: 125 }
+    let slash = full.split_once("/") ?? fail core.Failed { why: "invalid reference format: $given", code: 125 }
+    let colon = slash.after.split_once(":") ?? fail core.Failed { why: "invalid reference format: $given", code: 125 }
+    let n = Name { full: full.clone(), host: slash.before.clone(), repo: colon.before.clone(), reference: colon.after.clone() }
+    if at is .Ok(pair) {
+        n.reference = pair.after.clone()
+        n.full = "${n.host}/${n.repo}@${pair.after}"
+    }
+    n
+}
+
+/// Fetches the image and files it under its name. The caller holds the store.
+fn pull_image(p: core.Paths, n: Name, quiet: bool) -> Record needs { Host } fails { core.Failed } {
+    let r = connect(n)
+    let f = provide { http.Client.Reactor(r.policy()), http.Client.Redirects(http.RedirectConfig {}) } { find_parts(p, mut r, n)? }
+    let manifest = try { std.json.decode<Manifest>(f.manifest)? } catch { e => fail core.Failed { why: "bad manifest for ${n.full}: ${e.format()}", code: 125 } }
+    let (digest, raw, config) = (f.digest.clone(), f.manifest.clone(), f.config.clone())
+    let image = read_config(config)?
+    if image.layers.len() != manifest.layers.len() { fail core.Failed { why: "${n.full}: config and manifest disagree on layers", code: 125 } }
+
+    if !quiet { std.sys.Stdio.eprintln("${n.reference}: Pulling from ${n.repo}") }
+    let layers: Vec<Layer> = []
+    for i in 0..image.layers.len() {
+        let d = manifest.layers[i]
+        layers.push(Layer { digest: d.digest.clone(), diff: image.layers[i].clone(), media: d.mediaType.clone(), size: d.size })
+    }
+    image.size = take_layers(p, .Some(r), layers, quiet)?
+    image.digest = digest.clone()
+    let id = keep(p, raw)?
+    let blobs: Vec<str> = [id.clone(), keep(p, config)?]
+    for l in layers { blobs.push(l.digest.clone()) }
+    if !quiet { std.sys.Stdio.eprintln("Digest: $digest\nStatus: Downloaded newer image for ${familiar(n.full)}") }
+    Record { image, manifest: id, blobs }
+}
+
+priv struct Parts { digest: str, manifest: str, config: str }
+
+/// The three small texts that say what an image is. What is already here isn't asked for again.
+priv fn find_parts(p: core.Paths, mut r: Registry, n: Name) -> Parts needs { core.Host, http.Client } fails { core.Failed } {
+    let top = ask(p, mut r, n, "manifests", n.reference)?
+    let manifest = choose(p, mut r, n, top)?
+    let m = try { std.json.decode<Manifest>(manifest)? } catch { e => fail core.Failed { why: "bad manifest for ${n.full}: ${e.format()}", code: 125 } }
+    Parts { digest: "sha256:${oci.digest(top)}", config: ask(p, mut r, n, "blobs", m.config.digest)?, manifest }
+}
+
+/// Reads a manifest or config by tag or digest, and checks and keeps it.
+priv fn ask(p: core.Paths, mut r: Registry, n: Name, kind: str, what: str) -> str needs { core.Host, http.Client } fails { core.Failed } {
+    let fixed = what.starts_with("sha256:")
+    let here = if fixed { std.sys.Fs.read_text(blob_file(p, what)) ?? "" } else { "" }
+    if here != "" && "sha256:${oci.digest(here)}" == what { return here }
+    let text = try { r.read(kind, what)? } catch { e => {
+        if e.why.ends_with("answered 404") { fail core.Failed { why: "manifest for ${familiar(n.full)} not found: manifest unknown: manifest unknown", code: 125 } }
+        // The Hub answers this for repositories that don't exist.
+        if e.why.ends_with("answered 401") || e.why.ends_with("answered 403") {
+            fail core.Failed { why: "pull access denied for ${familiar("${n.host}/${n.repo}")}, repository does not exist or may require 'docker login'", code: 125 }
+        }
+        fail core.Failed { why: "${familiar(n.full)}: ${e.why}", code: 125 }
+    } }
+    if fixed && "sha256:${oci.digest(text)}" != what { fail core.Failed { why: "${n.full}: the registry sent something else than $what", code: 125 } }
+    let _ = keep(p, text)?
+    text
+}
+
+/// The manifest for this machine, going through an index if there is one.
+priv fn choose(p: core.Paths, mut r: Registry, n: Name, top: str) -> str needs { core.Host, http.Client } fails { core.Failed } {
+    let index = std.json.decode<Index>(top) ?? Index {}
+    if index.manifests.len() == 0 { return top.clone() }
+    for d in index.manifests {
+        let platform = d.platform ?? Platform { os: "linux", architecture: architecture() }
+        if platform.os == "linux" && platform.architecture == architecture() { return ask(p, mut r, n, "manifests", d.digest)? }
+    }
+    fail core.Failed { why: "no matching manifest for linux/${architecture()} in the manifest list entries", code: 125 }
+}
+
+/// Files a small blob and returns its digest.
+fn keep(p: core.Paths, raw: str) -> str needs { core.Host } fails { core.Failed } {
+    let digest = "sha256:${oci.digest(raw)}"
+    try { std.sys.Fs.write_atomic(blob_file(p, digest), std.bytes.of_str(raw))? } catch { _ => fail core.Failed { why: "cannot write ${blob_file(p, digest)}", code: 125 } }
+    digest
+}
+
+/// Makes sure every layer is there, packed and unpacked, and returns their size unpacked.
+/// Without a registry they all have a file.
+fn take_layers(p: core.Paths, r: Option<Registry>, layers: Vec<Layer>, quiet: bool) -> u64 needs { Host } fails { core.Failed } {
+    let tmp = "${p.images()}/tmp/${core.new_id()?}"
+    core.make_dir(tmp)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let todo: Vec<Layer> = []
+    let seen: Set<str> = Set.new()
+    for l in layers {
+        if !seen.insert(l.diff.clone()) { continue }
+        if whole(p, l.diff) && (l.file != "" || (std.sys.Fs.exists(blob_file(p, l.digest)) ?? false)) {
+            if !quiet { std.sys.Stdio.eprintln("${nice(l.digest)}: Already exists") }
+            continue
+        }
+        todo.push(l.clone())
+    }
+    // The biggest first, so that it isn't what everyone waits for in the end.
+    todo.sort_by_key(|l: Layer| -> u64 { 0xFFFFFFFFFFFF - std.num.min(l.size, 0xFFFFFFFFFFFF) })
+    run_all(p, r, todo, tmp, quiet)?
+
+    let boot = boot_id()
+    for l in todo {
+        let made = "$tmp/${short(l.diff)}"
+        try {
+            std.sys.Fs.write_atomic("$made/unsafe", std.bytes.of_str(boot))?
+            // It isn't there if this one was already here, or came from a file.
+            if std.sys.Fs.exists("$made/blob")? { std.sys.Fs.rename("$made/blob", blob_file(p, l.digest))? }
+        } catch { _ => fail core.Failed { why: "cannot store layer ${nice(l.digest)}; is the disk full?" } }
+        // A half-written one from before a power cut has to go.
+        if !whole(p, l.diff) { let _ = try std.sys.Fs.rename(layer_dir(p, l.diff), "$tmp/old-${short(l.diff)}") }
+        let moved = try std.sys.Fs.rename(made, layer_dir(p, l.diff))
+        // It fails when someone else was faster, with the same content.
+        if moved is .Err(_) && !whole(p, l.diff) { fail core.Failed { why: "cannot store layer ${nice(l.digest)}" } }
+    }
+    flush_later(p, [layer_dir(p, l.diff) for l in todo])
+    let size: u64 = 0
+    for l in layers { size += std.text.parse_u64(std.sys.Fs.read_text("${layer_dir(p, l.diff)}/size") ?? "") ?? 0 }
+    size
+}
+
+fn boot_id() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "" }
+
+/// Unpacked, and really on disk: a layer still marked `unsafe` from an earlier boot met a power cut before it was flushed.
+fn whole(p: core.Paths, diff: str) -> bool needs { std.sys.Fs } { is_whole(layer_dir(p, diff)) }
+fn is_whole(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$dir/fs") ?? false) { return false }
+    let mark = std.sys.Fs.read_text("$dir/unsafe") ?? return true
+    mark == boot_id()
+}
+
+/// Flushing can take seconds when the disk is busy, so a process of its own does it and then takes the marks away.
+fn flush_later(p: core.Paths, dirs: Vec<str>) needs { core.Host } {
+    if dirs.len() == 0 || (core.Sys.fork() ?? -1) != 0 { return }
+    let _ = try core.Sys.setsid()
+    let _ = try core.Sys.close_range(436, 0, 0xFFFFFFFF, 0)
+    if (try core.open_path("${p.images()}/layers", core.O_DIRECTORY)) is .Ok(fd) {
+        if (try core.Sys.syncfs(fd)) is .Ok(_) { for d in dirs { let _ = try std.sys.Fs.remove("$d/unsafe") } }
+    }
+    core.Sys.exit_now(0)
+}
+
+fn nice(digest: str) -> str { core.short(std.text.strip_prefix(digest, "sha256:") ?? digest) }
+
+priv fn run_all(p: core.Paths, r: Option<Registry>, todo: Vec<Layer>, tmp: str, quiet: bool) needs { Host } fails { core.Failed } {
+    let running: Map<i32, u64> = Map.new()
+    let next: u64 = 0
+    let why = ""
+    while running.len() > 0 || (next < todo.len() && why == "") {
+        if next < todo.len() && running.len() < AT_ONCE && why == "" {
+            let pid = core.ok(try core.Sys.fork(), "fork")?
+            if pid == 0 {
+                // PR_SET_PDEATHSIG, SIGKILL
+                let _ = try core.Sys.prctl(1, 9, 0, 0, 0)
+                core.Sys.umask(0)
+                let done = try take_layer(p, r, todo[next], "$tmp/${short(todo[next].diff)}")
+                if done is .Err(e) { let _ = try std.sys.Fs.write_atomic("$tmp/${short(todo[next].diff)}.error", std.bytes.of_str(e.why)) }
+                core.Sys.exit_now(if done is .Ok(_) { 0 } else { 1 })
+            }
+            running.insert(pid, next)
+            next += 1
+            continue
+        }
+        let status = core.CInt { value: 0 }
+        let pid = core.Sys.waitpid(-1, mut status, 0) ?? continue
+        let i = running.remove(pid) ?? continue
+        let l = todo[i]
+        if status.value == 0 {
+            if !quiet { std.sys.Stdio.eprintln("${nice(l.digest)}: Pull complete") }
+        } else if why == "" {
+            why = "layer ${nice(l.digest)}: ${std.sys.Fs.read_text("$tmp/${short(l.diff)}.error") ?? "the process unpacking it died"}"
+        }
+    }
+    if why != "" { fail core.Failed { why, code: 125 } }
+}
+
+/// Fills `dir` with blob, fs/ and size.
+priv fn take_layer(p: core.Paths, from: Option<Registry>, l: Layer, dir: str) needs { Host } fails { core.Failed } {
+    let r = from ?? return unpack_again(l, l.file, dir)?
+    if std.sys.Fs.exists(blob_file(p, l.digest)) ?? false {
+        if (try unpack_again(l, blob_file(p, l.digest), dir)) is .Ok(_) { return }
+        // Damaged by a power cut, for example. A fresh one takes its place.
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    let tries: u64 = 0
+    while true {
+        let i = Intake.new(l, dir, true)?
+        match try download(r, l, mut i) {
+            .Ok(_) => return i.finish(l, dir)?,
+            .Err(e) => {
+                tries += 1
+                if tries == 3 { fail e }
+                let _ = try std.sys.Fs.remove_tree(dir)
+                core.sleep_ms(500)
+            },
+        }
+    }
+}
+
+priv fn unpack_again(l: Layer, file: str, dir: str) needs { Host } fails { core.Failed } {
+    let i = Intake.new(l, dir, false)?
+    read_file(file, mut i)?
+    i.finish(l, dir)?
+}
+
+fn read_file(path: str, mut i: Intake) needs { core.Sys } fails { core.Failed } {
+    let fd = core.open_path(path, 0)?
+    defer core.close(fd)
+    let buf: Vec<u8> = Vec.filled(262144, 0u8)
+    while true {
+        let n = core.ok(try core.Sys.read(fd, mut buf.slice_mut(0, 262144)), path)?.to_u64()
+        if n == 0 { return }
+        i.feed(buf.view_of()[0..n])?
+    }
+}
+
+priv fn download(r: Registry, l: Layer, mut i: Intake) needs { Host } fails { core.Failed } {
+    let own = Registry { endpoint: r.endpoint.clone(), repo: r.repo.clone(), basic: r.basic.clone(), token: r.token.clone() }
+    // Blobs usually live on another host; the redirect layer keeps the token from going there.
+    provide { http.Client.Reactor(r.policy()), http.Client.Redirects(http.RedirectConfig {}) } {
+        let body = own.open("blobs", l.digest, l.size)?
+        defer http.Client.close_body_quiet(move body)
+        while true {
+            let chunk = http.Client.read_body(mut body, 262144) ?? fail core.Failed { why: "the download broke off" }
+            i.feed(chunk.data)?
+            if chunk.done { return }
+        }
+    }
+}
+
+@derive(Copy) enum Packing { Plain, Gzip, Zstd }
+
+/// Checks, stores, decompresses and unpacks one layer as its bytes come in.
+struct Intake {
+    sum: std.crypto.Sha256
+    plain_sum: std.crypto.Sha256
+    /// Where the packed bytes go, or -1.
+    blob: i32
+    root: i32
+    packing: Packing
+    gzip: std.compress.gzip.Decoder
+    /// zstd is rare, so it is decompressed in one piece at the end.
+    held: Vec<u8> = []
+    plain: Vec<u8> = []
+    unpacker: Unpacker
+}
+
+fn Intake.new(l: Layer, dir: str, store: bool) -> Intake needs { core.Host } fails { core.Failed } {
+    core.make_dir("$dir/fs")?
+    let root = core.open_path("$dir/fs", core.O_PATH | core.O_DIRECTORY)?
+    let _ = provide { std.mem.Arena } { core.ok(try core.Sys.chmod(core.cstr("$dir/fs")?, 0o755), "chmod")? }
+    // O_WRONLY | O_CREAT
+    let blob = if store { provide { std.mem.Arena } { core.ok(try core.Sys.open(core.cstr("$dir/blob")?, 0x80041, 0o644), "$dir/blob")? } } else { -1 }
+    Intake.into(root, blob, packing_of(l.media)?)
+}
+
+fn Intake.into(root: i32, blob: i32, packing: Packing) -> Intake {
+    Intake {
+        sum: std.crypto.Sha256.new(), plain_sum: std.crypto.Sha256.new(), blob, root, packing,
+        gzip: std.compress.gzip.Decoder.with_options(.{ max_out: 1099511627776 }), unpacker: Unpacker.new(root),
+    }
+}
+
+priv fn packing_of(media: str) -> Packing fails { core.Failed } {
+    if media.ends_with("gzip") { return .Gzip }
+    if media.ends_with("zstd") { return .Zstd }
+    if media.ends_with("tar") { return .Plain }
+    fail core.Failed { why: "cannot unpack $media" }
+}
+
+fn Intake.feed(mut i: Intake, data: [u8]) needs { core.Sys } fails { core.Failed } {
+    i.sum.update(data)
+    if i.blob >= 0 { core.ok(try core.write_all(i.blob, data), "store the layer")? }
+    match i.packing {
+        .Zstd => i.held.push_bytes(data),
+        .Gzip => i.inflate(data, false)?,
+        .Plain => i.take_plain(data)?,
+    }
+}
+
+priv fn Intake.take_plain(mut i: Intake, data: [u8]) needs { core.Sys } fails { core.Failed } {
+    i.plain_sum.update(data)
+    i.unpacker.feed(data)?
+}
+
+priv fn Intake.inflate(mut i: Intake, data: [u8], last: bool) needs { core.Sys } fails { core.Failed } {
+    let input = data
+    while true {
+        i.plain.clear()
+        let fine = if last { (try i.gzip.finish_bounded(STEP, mut i.plain)) is .Ok(_) } else { (try i.gzip.push_bounded(input, STEP, mut i.plain)) is .Ok(_) }
+        if !fine { fail core.Failed { why: "it doesn't decompress" } }
+        input = data[data.len()..data.len()]
+        if i.plain.len() == 0 { return }
+        i.plain_sum.update(i.plain)
+        i.unpacker.feed(i.plain)?
+    }
+}
+
+/// Call once after the last piece, and `unpacker.finish` after that.
+fn Intake.end(mut i: Intake) needs { core.Sys } fails { core.Failed } {
+    if i.packing is .Gzip { i.inflate([], true)? }
+    if i.packing is .Zstd {
+        let plain = std.compress.zstd.decompress(i.held, 17179869184) ?? fail core.Failed { why: "it doesn't decompress" }
+        i.take_plain(plain)?
+    }
+}
+
+fn Intake.finish(mut i: Intake, l: Layer, dir: str) needs { core.Host } fails { core.Failed } {
+    i.end()?
+    if "sha256:${std.enc.hex_32(i.sum.finish())}" != l.digest { fail core.Failed { why: "filesystem layer verification failed for digest ${l.digest}" } }
+    if "sha256:${std.enc.hex_32(i.plain_sum.finish())}" != l.diff { fail core.Failed { why: "the unpacked layer doesn't match ${l.diff}" } }
+    i.unpacker.finish()?
+    if i.blob >= 0 { core.close(i.blob) }
+    core.close(i.root)
+    try { std.sys.Fs.write_atomic("$dir/size", std.bytes.of_str("${i.unpacker.size}"))? } catch { _ => fail core.Failed { why: "cannot write $dir/size" } }
+}

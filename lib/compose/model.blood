@@ -1,0 +1,77 @@
+/// A project as its Compose files describe it, ready to run.
+namespace compose
+
+@derive(std.Eq, Copy) pub enum Condition { Started, Healthy, Completed }
+
+/// `required` false: a missing or failed dependency only warns.
+pub struct Dependency { service: str, condition: Condition = .Started, restart: bool = false, required: bool = true }
+
+/// `draft` is ready for `engine.create` apart from its name and Compose's labels: absolute bind paths, real volume and network
+/// names, and the service's name as a network alias.
+pub struct Service {
+    name: str
+    draft: core.Container
+    build: Option<images.BuildOptions> = .None
+    depends_on: Vec<Dependency> = []
+    profiles: Vec<str> = []
+    /// Its profile is on, or it has none.
+    active: bool = true
+    scale: u64 = 1
+    pull_policy: str = ""
+}
+
+/// A top-level network or volume. `name` is the real one; `external` means it must exist already.
+pub struct Resource { key: str, name: str, external: bool = false, internal: bool = false, subnet: str = "", labels: Map<str, str> = Map.new() }
+
+pub struct Project {
+    name: str
+    dir: str
+    files: Vec<str>
+    services: Vec<Service>
+    networks: Vec<Resource> = []
+    volumes: Vec<Resource> = []
+    /// What `config` prints, and the variables that had no value.
+    text: str = ""
+    missing: Vec<str> = []
+}
+
+/// The options before the command: -p, -f, --profile, --env-file, --project-directory. Commands that only look at what already
+/// runs do without the services' env files.
+pub struct Source { name: str = "", files: Vec<str> = [], profiles: Vec<str> = [], env_files: Vec<str> = [], dir: str = "", needs_env: bool = true }
+
+pub fn Project.service(p: Project, name: str) -> Service fails { core.Failed } {
+    for s in p.services { if s.name == name { return s.clone() } }
+    fail core.Failed { why: "no such service: $name" }
+}
+
+/// What tells whether a container still is what the files say. Building and starting order aren't part of it.
+pub fn Service.hash(s: Service) -> str { oci.digest(std.json.encode(s.draft)) }
+
+/// The services named, or all active ones, each after those it depends on.
+pub fn Project.chosen(p: Project, names: Vec<str>, with_dependencies: bool) -> Vec<Service> fails { core.Failed } {
+    let wanted: Vec<str> = if names.len() > 0 { names.clone() } else { [s.name.clone() for s in p.services if s.active] }
+    // Naming a service turns its profiles on.
+    let profiles: Set<str> = Set.new()
+    for name in wanted { for f in p.service(name)?.profiles { let _ = profiles.insert(f.clone()) } }
+    let out: Vec<Service> = []
+    for name in wanted { p.add(name, wanted, profiles, with_dependencies, mut out, [])? }
+    out
+}
+
+priv fn Project.add(p: Project, name: str, wanted: Vec<str>, profiles: Set<str>, with_dependencies: bool, mut out: Vec<Service>, path: Vec<str>) fails { core.Failed } {
+    for s in out { if s.name == name { return } }
+    let way = path.clone()
+    way.push(name.clone())
+    if path.contains(name) { fail core.Failed { why: "dependency cycle detected: ${std.text.join(way, " -> ")}" } }
+    let s = p.service(name)?
+    for d in s.depends_on {
+        if !with_dependencies && !wanted.contains(d.service) { continue }
+        let other = p.service(d.service)?
+        if !other.active && !other.profiles.any({ (f: str) -> bool => profiles.contains(f) }) {
+            if !d.required { continue }
+            fail core.Failed { why: "service \"$name\" depends on undefined service \"${d.service}\": invalid compose project" }
+        }
+        p.add(d.service, wanted, profiles, with_dependencies, mut out, way)?
+    }
+    out.push(s)
+}

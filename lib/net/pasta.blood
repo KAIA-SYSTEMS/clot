@@ -1,0 +1,52 @@
+/// The engine network namespace's way out: one pasta process, which turns packets into ordinary sockets of the user's.
+namespace net
+
+const TAP: str = "tap0"
+/// Its own little network, out of the way of any real one.
+const TAP_IP: str = "169.254.100.1"
+const TAP_GATEWAY: u32 = 0xA9FE6402
+/// Inside containers, the host's 127.0.0.1. `host-gateway` in extra_hosts means this.
+const HOST_IP: str = "169.254.1.2"
+
+/// Starts pasta unless it runs. False when it can't, for example without any network; containers then only reach each other.
+fn way_out(p: core.Paths) -> bool needs { core.Host } fails { core.Failed } {
+    let pid = sandbox.holder(p)?
+    if running(p, pid) { return true }
+    let lock = core.lock("${p.run}/pasta.lock")?
+    defer core.close(lock)
+    if running(p, pid) { return true }
+    let program = find_pasta() ?? return false
+    let cmd = std.sys.command(program)
+    // It goes into the background by itself once the interface is up.
+    cmd.args = ["--config-net", "--netns", "/proc/$pid/ns/net", "--runas", "0:0", "-4", "-a", TAP_IP, "-n", "30", "-g", show_ip(TAP_GATEWAY),
+        "-I", TAP, "-t", "none", "-u", "none", "-T", "none", "-U", "none", "--no-map-gw", "--map-host-loopback", HOST_IP,
+        "--no-dhcp", "--quiet", "--pid", "${p.run}/pasta.pid"]
+    let side = core.split()?
+    if side.pid == 0 {
+        // The monitor blocks signals that pasta needs, to collect its helpers and to be stopped.
+        core.unblock_signals()
+        let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        let result: Result<(), core.Failed> = if done is .None { .Err(core.Failed { why: "cannot start pasta" }) } else { .Ok(()) }
+        side.finish(result)
+    }
+    if (try side.result()) is .Err(_) { return false }
+    let number = (std.sys.Fs.read_text("${p.run}/pasta.pid") ?? "").trim().clone()
+    let started = core.start_time((std.text.parse_i64(number) ?? 0).to_i32())
+    let _ = try std.sys.Fs.write_atomic("${p.run}/pasta", std.bytes.of_str("$number $started $pid"))
+    started != ""
+}
+
+/// Whether this holder's pasta runs. The one of a holder that died stays for up to a second, and helps nobody.
+priv fn running(p: core.Paths, holder: i32) -> bool needs { std.sys.Fs } {
+    let parts = (std.sys.Fs.read_text("${p.run}/pasta") ?? "").split(" ")
+    if parts.len() != 3 || parts[1] == "" || parts[2] != "$holder" { return false }
+    core.start_time((std.text.parse_i64(parts[0]) ?? 0).to_i32()) == parts[1]
+}
+
+priv fn find_pasta() -> Option<str> needs { core.Host } {
+    if std.sys.Env.var("CLOT_PASTA") is .Some(path) { return .Some(path.clone()) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") { if std.sys.Fs.exists("$dir/pasta") ?? false { return .Some("$dir/pasta") } }
+    let own = "${std.sys.Env.var("HOME") ?? ""}/.local/lib/clot/pasta"
+    if std.sys.Fs.exists(own) ?? false { .Some(own) } else { .None }
+}

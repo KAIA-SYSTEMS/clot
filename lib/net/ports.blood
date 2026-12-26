@@ -1,0 +1,227 @@
+/// Published ports: a child of the monitor copies bytes between the host's ports and the container.
+namespace net
+
+/// A listening socket opened on the host for one published port. `port.host_port` is the real one.
+pub struct Listener { fd: i32, port: core.Port }
+
+/// Opens every published port. Call while still in the host's network namespace, before starting anything,
+/// so that a taken port fails the start with Docker's message.
+pub fn listen(ports: Vec<core.Port>) -> Vec<Listener> needs { core.Host } fails { core.Failed } {
+    let out: Vec<Listener> = []
+    for p in ports {
+        match try open_port(p) {
+            .Ok(l) => out.push(l),
+            .Err(e) => {
+                for l in out { core.close(l.fd) }
+                fail e
+            },
+        }
+    }
+    out
+}
+
+priv fn open_port(p: core.Port) -> Listener needs { core.Host } fails { core.Failed } {
+    let kind = if p.protocol == "udp" { DATAGRAM } else { STREAM }
+    let fd = match try open_host(p, kind) {
+        .Ok(fd) => core.raise(fd)?,
+        .Err(e) => fail core.Failed { why: "failed to set up container networking: ${refusal(p, e)}", code: 125 },
+    }
+    let got = core.SockAddr { bytes: [0; 128] }
+    let len = core.CInt { value: 128 }
+    let _ = core.ok(try core.Sys.getsockname(fd, mut got, mut len), "getsockname")?
+    let port = p.clone()
+    port.host_port = port_of(got)
+    Listener { fd, port }
+}
+
+/// All addresses means IPv6 too, as with Docker: `localhost` is often ::1.
+priv fn open_host(p: core.Port, kind: i32) -> i32 needs { core.Sys } fails { std.os.Errno } {
+    if p.host_ip == "::1" { return open_on(kind, address6(1, p.host_port))? }
+    if p.host_ip == "" || p.host_ip == "::" {
+        match try open_on(kind, address6(0, p.host_port)) {
+            .Ok(fd) => return fd,
+            // EAFNOSUPPORT: this kernel runs without IPv6.
+            .Err(e) => if e.code != 97 { fail e },
+        }
+        return open_on(kind, address(0, p.host_port))?
+    }
+    let ip = parse_ip(p.host_ip) ?? fail std.os.Errno { code: 22 }
+    open_on(kind, address(ip, p.host_port))?
+}
+
+priv fn refusal(p: core.Port, e: std.os.Errno) -> str {
+    let at = "${if p.host_ip == "" { "0.0.0.0" } else { p.host_ip }}:${p.host_port}"
+    // EADDRINUSE, EACCES
+    if e.code == 98 { return "Bind for $at failed: port is already allocated" }
+    if e.code == 13 { return "Bind for $at failed: ports this low need root, or a lower net.ipv4.ip_unprivileged_port_start" }
+    "Bind for $at failed: ${e.message()}"
+}
+
+/// Bytes read from one side and not yet written to the other.
+struct Flow { data: core.Queue, ended: bool = false, closed: bool = false }
+
+struct Connection { client: i32, server: i32, up: Flow, down: Flow, over: bool = false }
+
+/// Someone who sent a datagram, with a socket of their own towards the container, so that answers find the way back.
+struct Peer { from: core.SockAddr, len: u32, listener: u64, fd: i32, last: u64 }
+
+/// Someone who sent nothing for this long, in ns, is gone.
+priv const SILENT: i64 = 60000000000
+
+struct Forwarder { listeners: Vec<Listener>, ip: u32, connections: Vec<Connection> = [], peers: Vec<Peer> = [] }
+
+/// Forwards the listeners to `ip`, as seen in the network of the process `pid`, until killed. Run it in a forked child; it never returns normally.
+pub fn serve(pid: i32, move listeners: Vec<Listener>, ip: str) needs { core.Host } fails { core.Failed } {
+    // The listeners stay on the host's side; what is opened from here on is on the containers'.
+    join_network(pid)?
+    // RLIMIT_NOFILE: two descriptors per connection.
+    let _ = try core.Sys.setrlimit(7, core.Rlimit { soft: 524288, hard: 524288 })
+    for l in listeners { core.unblock(l.fd)? }
+    let f = Forwarder { listeners, ip: parse_ip(ip) ?? 0 }
+    while true { f.turn() }
+}
+
+priv fn Forwarder.turn(mut f: Forwarder) needs { core.Host } {
+    f.forget_peers()
+    let fds: Vec<core.PollFd> = [core.watch(l.fd, core.POLLIN) for l in f.listeners]
+    let first_connection = fds.len()
+    for c in f.connections {
+        fds.push(core.watch(c.client, wants(c.up, c.down)))
+        fds.push(core.watch(c.server, wants(c.down, c.up)))
+    }
+    let first_peer = fds.len()
+    for p in f.peers { fds.push(core.watch(p.fd, core.POLLIN)) }
+    core.wait_any(mut fds, if f.peers.len() > 0 { SILENT / 1000000 } else { -1 })
+
+    for i in 0..f.connections.len() {
+        let client = fds[first_connection + i * 2].revents
+        let server = fds[first_connection + i * 2 + 1].revents
+        if client | server != 0 { f.connections[i].move_bytes(client, server) }
+    }
+    for i in 0..f.peers.len() { if fds[first_peer + i].revents != 0 { f.answer_peer(i) } }
+    f.forget()
+    for i in 0..f.listeners.len() {
+        if fds[i].revents == 0 { continue }
+        if f.listeners[i].port.protocol == "udp" { f.take_datagrams(i) } else { f.let_in(i) }
+    }
+}
+
+/// A side is read only when what it sent before has gone out.
+priv fn wants(from: Flow, to: Flow) -> i16 {
+    (if from.data.len() == 0 && !from.ended { core.POLLIN } else { 0 }) | (if to.data.len() > 0 { core.POLLOUT } else { 0 })
+}
+
+priv fn Forwarder.let_in(mut f: Forwarder, i: u64) needs { core.Sys } {
+    while accept(f.listeners[i].fd) is .Some(client) {
+        // Not waiting: a refusal shows up as an error on the first read.
+        match try towards(f.ip, f.listeners[i].port.container_port, STREAM) {
+            .Ok(server) => {
+                // IPPROTO_TCP, TCP_NODELAY: whoever sent these bytes has already decided how to group them.
+                for fd in [client, server] { let _ = try set(fd, 6, 1) }
+                f.connections.push(Connection { client, server, up: new_flow(), down: new_flow() })
+            },
+            .Err(_) => core.close(client),
+        }
+    }
+}
+
+priv fn new_flow() -> Flow { Flow { data: core.Queue.new() } }
+
+priv fn towards(ip: u32, port: u64, kind: i32) -> i32 needs { core.Sys } fails { std.os.Errno } {
+    let fd = core.Sys.socket(INET, kind, 0)?
+    let to = address(ip, port)
+    match try core.Sys.connect(fd, to.raw, to.len) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            // EINPROGRESS
+            if e.code == 115 { return fd }
+            core.close(fd)
+            fail e
+        },
+    }
+}
+
+priv fn Connection.move_bytes(mut c: Connection, client: i16, server: i16) needs { core.Sys } {
+    if !c.up.pump(c.client, c.server, client) || !c.down.pump(c.server, c.client, server) { c.over = true }
+    // POLLERR; POLLHUP on a side that has nothing more to say also can't be written to.
+    if (client | server) & 8 != 0 { c.over = true }
+    if (client & 16 != 0 && c.up.ended) || (server & 16 != 0 && c.down.ended) { c.over = true }
+    if c.up.closed && c.down.closed { c.over = true }
+}
+
+/// Reads once if there is something, and writes what fits. False when the other side is gone.
+priv fn Flow.pump(mut f: Flow, from: i32, to: i32, events: i16) -> bool needs { core.Sys } {
+    if f.data.len() == 0 && !f.ended && events & (core.POLLIN | 16) != 0 {
+        if core.take(from, mut f.data.data) is .None { f.ended = true }
+    }
+    if !f.data.flush(to) { return false }
+    if f.ended && !f.closed && f.data.len() == 0 {
+        // One direction ended; the other may go on.
+        let _ = try core.Sys.shutdown(to, 1)
+        f.closed = true
+    }
+    true
+}
+
+priv fn Forwarder.forget(mut f: Forwarder) needs { core.Sys } {
+    let i: u64 = 0
+    while i < f.connections.len() {
+        if f.connections[i].over {
+            core.close(f.connections[i].client)
+            core.close(f.connections[i].server)
+            let _ = try f.connections.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn Forwarder.take_datagrams(mut f: Forwarder, i: u64) needs { core.Host } {
+    let data: [u8; 65536] = [0; 65536]
+    while true {
+        let from = core.SockAddr { bytes: [0; 128] }
+        let len = core.CInt { value: 128 }
+        let n = core.Sys.recvfrom(f.listeners[i].fd, mut data[0..65536], 0, mut from, mut len) ?? return
+        let fd = f.peer(i, from, len.value.to_u32()) ?? continue
+        let _ = try core.Sys.send(fd, data[0..n.to_u64()], 0)
+    }
+}
+
+priv fn Forwarder.forget_peers(mut f: Forwarder) needs { core.Host } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < f.peers.len() {
+        if now - f.peers[i].last > SILENT.to_u64() {
+            core.close(f.peers[i].fd)
+            let _ = try f.peers.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The sender's own socket towards the container.
+priv fn Forwarder.peer(mut f: Forwarder, listener: u64, from: core.SockAddr, len: u32) -> Option<i32> needs { core.Host } {
+    let now = std.sys.Clock.now()
+    for p in mut f.peers {
+        if p.listener == listener && same(p.from, from) {
+            p.last = now
+            return .Some(p.fd)
+        }
+    }
+    let fd = towards(f.ip, f.listeners[listener].port.container_port, DATAGRAM) ?? return .None
+    f.peers.push(Peer { from, len, listener, fd, last: now })
+    .Some(fd)
+}
+
+priv fn same(a: core.SockAddr, b: core.SockAddr) -> bool {
+    for i in 0..28 { if a.bytes[i] != b.bytes[i] { return false } }
+    true
+}
+
+priv fn Forwarder.answer_peer(mut f: Forwarder, i: u64) needs { core.Host } {
+    let data: [u8; 65536] = [0; 65536]
+    f.peers[i].last = std.sys.Clock.now()
+    let n = core.Sys.recv(f.peers[i].fd, mut data[0..65536], 0) ?? return
+    let _ = try core.Sys.sendto(f.listeners[f.peers[i].listener].fd, data[0..n.to_u64()], 0, f.peers[i].from, f.peers[i].len)
+}

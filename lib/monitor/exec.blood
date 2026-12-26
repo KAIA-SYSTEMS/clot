@@ -1,0 +1,94 @@
+namespace monitor
+
+/// Runs a command in the container with the caller's stdio (or a terminal), and returns its exit code.
+pub fn exec(p: core.Paths, c: core.Container, e: core.Exec, detach: bool) -> i32 needs { core.Host } fails { core.Failed } {
+    let s = state(p, c.id)?
+    if s.status == .Paused { fail core.Failed { why: "Container ${c.name} is paused, unpause the container before exec" } }
+    if s.status != .Running { fail core.Failed { why: "container ${c.id} is not running" } }
+    let pid = s.pid.to_i32()
+    let null = core.raise(core.open_path("/dev/null", 2)?)?
+    defer core.close(null)
+    if detach {
+        let _ = sandbox.exec(p, c, pid, e, sandbox.Io { stdin: null, stdout: null, stderr: null })?
+        return 0
+    }
+    core.Sys.signal(13, 1)
+    if e.tty { return exec_terminal(p, c, pid, e)? }
+    let out = core.pipe()?
+    let err = core.pipe()?
+    let input = if e.stdin { core.pipe()? } else { core.Pair { a: null, b: -1 } }
+    let child = try sandbox.exec(p, c, pid, e, sandbox.Io { stdin: input.a, stdout: out.b, stderr: err.b })
+    for fd in [out.b, err.b] { core.close(fd) }
+    if e.stdin { core.close(input.a) }
+    copy_until_exit(child?, input.b, out.a, err.a, .None)?
+}
+
+fn exec_terminal(p: core.Paths, c: core.Container, pid: i32, e: core.Exec) -> i32 needs { core.Host } fails { core.Failed } {
+    let terminal = open_terminal(pid, window())?
+    let child = try sandbox.exec(p, c, pid, e, sandbox.Io { stdin: terminal.b, stdout: terminal.b, stderr: terminal.b })
+    core.close(terminal.b)
+    let number = child?
+    let old: Option<core.Termios> = if e.stdin { make_raw() } else { .None }
+    let input = if e.stdin { core.duplicate(terminal.a)? } else { -1 }
+    let code = try copy_until_exit(number, input, terminal.a, -1, .Some(terminal.a))
+    restore(old)
+    code?
+}
+
+/// Copies between the caller and the command's pipes until the command has ended. What it left in the background
+/// may keep the pipes open; Docker doesn't wait for that either.
+fn copy_until_exit(child: i32, given_input: i32, out: i32, err: i32, terminal: Option<i32>) -> i32 needs { core.Host } fails { core.Failed } {
+    let input = given_input
+    let caught = if terminal is .Some(_) { core.signals([17i32, 28, 1, 15])? } else { core.signals([17i32])? }
+    for fd in [input, out, err] { if fd >= 0 { core.unblock(fd)? } }
+    let sources = [out, err]
+    let typed = core.Queue.new()
+    let reading = input >= 0
+    let escape = Escape {}
+    let data = std.bytes.Bytes.new()
+    let code: Option<i32> = .None
+    // SIGCHLD may have come before it was caught.
+    let first = true
+    while true {
+        let fds: Vec<core.PollFd> = [
+            core.watch(if reading && typed.len() < core.CHUNK { 0 } else { -1 }, core.POLLIN), core.watch(if typed.len() > 0 { input } else { -1 }, core.POLLOUT),
+            core.watch(sources[0], core.POLLIN), core.watch(sources[1], core.POLLIN), core.watch(caught, core.POLLIN),
+        ]
+        core.wait_any(mut fds, if first || code is .Some(_) { 0 } else { -1 })
+        let moved = false
+        if fds[0].revents != 0 {
+            let old = typed.data.len()
+            if core.take(0, mut typed.data) is .None { reading = false }
+            if terminal is .Some(_) && escape.scan(typed.data.view_range(old, typed.data.len())) { return 0 }
+        }
+        if input >= 0 && (!typed.flush(input) || (!reading && typed.len() == 0)) {
+            core.close(input)
+            input = -1
+            reading = false
+        }
+        for i in 0..2 {
+            if fds[i + 2].revents == 0 { continue }
+            data.clear()
+            if core.take(sources[i], mut data) is .None {
+                core.close(sources[i])
+                sources[i] = -1
+            } else if data.len() > 0 {
+                moved = true
+                show(if i == 0 { 'o' } else { 'e' }, data)?
+            }
+        }
+        if code is .Some(n) { if !moved { return n } }
+        if fds[4].revents != 0 || first {
+            while true {
+                let n = core.next_signal(caught)
+                if n == 0 { break }
+                if n == 28 && terminal is .Some(fd) { resize(fd, window()) }
+                if n == 1 || n == 15 { return 128 + n }
+            }
+            let status = core.CInt { value: 0 }
+            if (core.Sys.waitpid(child, mut status, 1) ?? 0) == child { code = .Some(core.exit_code(status.value)) }
+        }
+        first = false
+    }
+    0
+}

@@ -1,0 +1,149 @@
+/// What lies in `images/`, all shared between images:
+///
+///     tags/<name>            a Record; '/' in the name is written as '%'. An image without a name is under its id.
+///     blobs/sha256/<digest>  manifests, configs and packed layers, as they came
+///     layers/<short>/fs      one unpacked layer; <short> is the start of its diff id
+///     layers/<short>.<uid>.<gid>/fs  the same with other owners: see owners.blood. It stays as long as its original.
+///     layers/empty/fs        what an image without layers starts from
+///     cache/<key>            the layer that a build step made; `caches/` has the folders of `RUN --mount=type=cache`
+///     tmp/                   work in progress
+namespace images
+
+@derive(std.Json) struct Record {
+    image: Image
+    /// Digest of the manifest for this machine, and of every blob it needs, the manifest and config included.
+    manifest: str
+    blobs: Vec<str>
+}
+
+fn tag_file(p: core.Paths, name: str) -> str { "${p.images()}/tags/${name.replace("/", "%")}" }
+fn blob_file(p: core.Paths, digest: str) -> str { "${p.images()}/blobs/sha256/${std.text.strip_prefix(digest, "sha256:") ?? digest}" }
+
+/// Long enough to never meet another by chance or on purpose, short enough for 128 of them in one mount.
+fn short(diff: str) -> str { (std.text.strip_prefix(diff, "sha256:") ?? diff)[0..24].clone() }
+fn layer_dir(p: core.Paths, diff: str) -> str { "${p.images()}/layers/${short(diff)}" }
+
+/// `core.Container.root`: the layers from the top down, as overlayfs wants them, relative to `images/layers`.
+fn root_of(diffs: Vec<str>) -> str {
+    if diffs.len() == 0 { return "empty/fs" }
+    let parts: Vec<str> = []
+    for i in 0..diffs.len() { parts.push("${short(diffs[diffs.len() - 1 - i])}/fs") }
+    std.text.join(parts, ":")
+}
+
+fn prepare(p: core.Paths) needs { core.Host } fails { core.Failed } {
+    for dir in ["tags", "blobs/sha256", "layers/empty/fs", "cache", "caches", "tmp"] { core.make_dir("${p.images()}/$dir")? }
+}
+
+/// Held shared by whoever uses content that no record names yet, and alone to delete.
+pub fn hold(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
+    prepare(p)?
+    let fd = core.open_path("${p.images()}/tmp", core.O_DIRECTORY)?
+    // LOCK_SH
+    let _ = core.ok(try core.Sys.flock(fd, 1), "lock the images")?
+    fd
+}
+
+/// None if someone keeps using it for a second.
+fn hold_alone(p: core.Paths) -> Option<i32> needs { core.Host } fails { core.Failed } {
+    prepare(p)?
+    let fd = core.open_path("${p.images()}/tmp", core.O_DIRECTORY)?
+    for _ in 0..100 {
+        // LOCK_EX | LOCK_NB
+        if (try core.Sys.flock(fd, 6)) is .Ok(_) { return .Some(fd) }
+        core.sleep_ms(10)
+    }
+    core.close(fd)
+    .None
+}
+
+fn load(p: core.Paths, name: str) -> Option<Record> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(tag_file(p, name)) ?? return .None
+    let r = std.json.decode<Record>(text) ?? return .None
+    .Some(r)
+}
+
+/// Held while names change hands, never while something is fetched. Take it before `sweep`'s lock is asked for, and let go first.
+fn lock_tags(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
+    prepare(p)?
+    core.lock("${p.images()}/tags/.lock")?
+}
+
+fn save(p: core.Paths, name: str, move r: Record) needs { core.Host } fails { core.Failed } {
+    let lock = lock_tags(p)?
+    defer core.close(lock)
+    point(p, name, r)?
+}
+
+/// Points `name` at an image. The image that had the name keeps its id. The caller holds `lock_tags`.
+fn point(p: core.Paths, name: str, move r: Record) needs { core.Host } fails { core.Failed } {
+    if load(p, name) is .Some(old) {
+        if old.image.id != r.image.id && names_of(p, old.image.id).len() == 1 { write_record(p, old.image.id, old)? }
+    }
+    write_record(p, name, r)?
+    if name != r.image.id { let _ = try std.sys.Fs.remove(tag_file(p, r.image.id)) }
+}
+
+priv fn write_record(p: core.Paths, name: str, r: Record) needs { core.Host } fails { core.Failed } {
+    try { std.sys.Fs.write_atomic(tag_file(p, name), std.bytes.of_str(std.json.encode(r)))? } catch {
+        _ => fail core.Failed { why: "cannot write ${tag_file(p, name)}", code: 125 },
+    }
+}
+
+/// Every name in the store: tags, name@digest, and ids of images without either.
+fn names(p: core.Paths) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [e.name.replace("%", "/") for e in (std.sys.Fs.list("${p.images()}/tags") ?? []) if !e.name.starts_with(".")]
+    out.sort()
+    out
+}
+
+fn names_of(p: core.Paths, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in names(p) { if load(p, name) is .Some(r) { if r.image.id == id { out.push(name.clone()) } } }
+    out
+}
+
+/// Deletes blobs, layers and leftovers that nothing names. Containers and the build cache name their layers.
+/// While a long build or pull holds the store this does nothing; the next one does it. Nor does it delete anything
+/// when a record can't be read, since that one may need it.
+fn sweep(p: core.Paths) needs { core.Host } fails { core.Failed } {
+    let .Some(lock) = hold_alone(p)? else { return }
+    defer core.close(lock)
+    sweep_held(p)?
+}
+
+fn sweep_held(p: core.Paths) needs { core.Host } fails { core.Failed } {
+    let blobs: Set<str> = Set.new()
+    let layers: Set<str> = Set.new()
+    let _ = layers.insert("empty")
+    for e in (std.sys.Fs.list("${p.images()}/cache") ?? []) {
+        if e.name.starts_with("image-") { continue }
+        let _ = layers.insert(short((std.sys.Fs.read_text("${p.images()}/cache/${e.name}") ?? continue).split(" ")[0]))
+    }
+    for e in entries("${p.images()}/tags")? {
+        if e.starts_with(".") { continue }
+        let r = load(p, e.replace("%", "/")) ?? {
+            if !(std.sys.Fs.exists("${p.images()}/tags/$e") ?? true) { continue }
+            fail core.Failed { why: "cannot read ${p.images()}/tags/$e, so nothing was cleaned up" }
+        }
+        for b in r.blobs { let _ = blobs.insert(std.text.strip_prefix(b, "sha256:") ?? b.clone()) }
+        for diff in r.image.layers { let _ = layers.insert(short(diff)) }
+    }
+    for id in entries("${p.root}/containers")? {
+        // One that is being created holds the store, and has no record yet.
+        if !(std.sys.Fs.exists("${p.container(id)}/config.json") ?? true) { continue }
+        for part in core.load_container(p, id)?.root.split(":") { let _ = layers.insert(part.split("/")[0].split(".")[0].clone()) }
+    }
+    sweep_dir("${p.images()}/blobs/sha256", blobs)
+    sweep_dir("${p.images()}/layers", layers)
+    sweep_dir("${p.images()}/tmp", Set.new())
+}
+
+priv fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { core.Failed } {
+    if !(std.sys.Fs.exists(dir) ?? true) { return [] }
+    [e.name.clone() for e in (std.sys.Fs.list(dir) ?? fail core.Failed { why: "cannot read $dir" })]
+}
+
+priv fn sweep_dir(dir: str, keep: Set<str>) needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list(dir) ?? []) { if !keep.contains(e.name.split(".")[0]) { let _ = try std.sys.Fs.remove_tree("$dir/${e.name}") } }
+}

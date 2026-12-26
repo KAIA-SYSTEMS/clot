@@ -1,0 +1,203 @@
+/// Copies files and folders the way `cp -a` does, for `docker cp`, new volumes and COPY. Everything goes by folder
+/// descriptors and names without following links, so nothing in a container can lead a copy elsewhere.
+namespace core
+
+priv const RESOLVE_IN_ROOT: u64 = 0x10
+priv const NOFOLLOW: u64 = 0x20000
+
+@derive(Copy, std.Eq, std.Show) pub enum Kind { File, Folder, Link, Pipe, Other }
+
+@derive(Copy) pub struct Info { kind: Kind, mode: u32, uid: u32, gid: u32, links: u32, size: u64, inode: u64, changed: i64, changed_ns: i64 }
+
+@derive(std.Json, std.Eq, std.Show, Copy) pub struct Owner { uid: u32, gid: u32 }
+
+/// `owner` and `mode` (files and folders) replace what the originals have. `swap` copies a layer of an image, in which root and
+/// this user change places; what such a layer says about deleted files is copied too.
+@derive(Copy) pub struct CopyRules { owner: Option<Owner> = .None, mode: Option<u32> = .None, swap: Option<Owner> = .None }
+
+/// `id`, after root and `other` have changed places.
+pub fn swap(id: u32, other: u32) -> u32 {
+    if id == 0 { return other }
+    if id == other { 0 } else { id }
+}
+
+/// Opens `path` as a process would whose `/` is the folder `root`: no link or `..` leads out of it.
+/// `mode` counts only with O_CREAT. Returns a raw descriptor, closed on exec.
+pub fn open_in(root: i32, path: str, flags: u64, mode: u64 = 0) -> i32 needs { Sys } fails { std.os.Errno } {
+    let rules = OpenRules { flags: flags | O_CLOEXEC, mode, resolve: RESOLVE_IN_ROOT }
+    provide { std.mem.Arena } {
+        let at = std.ffi.CStr.from_str(path) ?? fail std.os.Errno { code: std.os.EINVAL }
+        while true {
+            // The kernel gives up on `..` with EAGAIN when anyone mounts or renames meanwhile, on the whole machine.
+            let fd = try { Sys.openat2(437, root.to_i64(), at, rules, 24)? } catch {
+                e => if e.code == std.os.EAGAIN { continue } else { fail e }
+            }
+            return fd.to_i32()
+        }
+    }
+    -1
+}
+
+/// What `name` in the folder `dir` is; a link is not followed. "." is the folder itself.
+pub fn info(dir: i32, name: str) -> Info needs { Sys } fails { std.os.Errno } { look_at(dir, name, 0x100)? }
+
+/// The same for something that is open.
+pub fn info_of(fd: i32) -> Info needs { Sys } fails { std.os.Errno } { look_at(fd, "", 0x1000)? }
+
+/// `flags`: AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH
+priv fn look_at(dir: i32, name: str, flags: i32) -> Info needs { Sys } fails { std.os.Errno } {
+    let s = Statx { head: [0; 7], mode: 0, pad: 0, inode: 0, size: 0, rest: [0; 8], changed: 0, changed_ns: 0, end: [0; 33] }
+    provide { std.mem.Arena } {
+        // STATX_BASIC_STATS
+        let _ = Sys.statx(dir, std.ffi.CStr.from_str(name) ?? fail std.os.Errno { code: std.os.EINVAL }, flags, 0x7FF, mut s)?
+    }
+    let kind: Kind = match s.mode.to_u32() & 0o170000 {
+        0o100000 => .File,
+        0o040000 => .Folder,
+        0o120000 => .Link,
+        0o010000 => .Pipe,
+        _ => .Other,
+    }
+    Info { kind, mode: s.mode.to_u32() & 0o7777, uid: s.head[5], gid: s.head[6], links: s.head[4], size: s.size, inode: s.inode, changed: s.changed, changed_ns: s.changed_ns.to_i64() }
+}
+
+/// Copies `name` of the folder `from` to `as_name` in the folder `to`, with everything below it. "." is the folder itself.
+/// Folders that exist are merged, and files replaced. Sockets and devices are left out, and so are the paths in `skip`,
+/// which start with `at`, the path of what is copied.
+pub fn copy_tree(from: i32, name: str, to: i32, as_name: str, rules: CopyRules, skip: Set<str> = Set.new(), at: str = "") needs { Sys, std.sys.Fs } fails { Failed } {
+    let c = Copier { rules, names: Vec.filled(65536, 0u8), value: Vec.filled(65536, 0u8), skip: skip.clone(), at: at.clone() }
+    c.copy_one(from, name, to, as_name)?
+}
+
+/// Copies what is in the open folder `from` into the open folder `to`, which keeps its own owner and mode.
+pub fn copy_contents(from: i32, to: i32, rules: CopyRules, skip: Set<str> = Set.new(), at: str = "") needs { Sys, std.sys.Fs } fails { Failed } {
+    let c = Copier { rules, names: Vec.filled(65536, 0u8), value: Vec.filled(65536, 0u8), skip: skip.clone(), at: at.clone() }
+    c.copy_all(from, to)?
+}
+
+/// `at` is the path of the folder being copied, kept only when there is something to skip.
+priv struct Copier { rules: CopyRules, names: Vec<u8>, value: Vec<u8>, skip: Set<str>, at: str }
+
+priv fn Copier.copy_one(mut c: Copier, from: i32, name: str, to: i32, as_name: str) needs { Sys, std.sys.Fs } fails { Failed } {
+    let i = ok(try info(from, name), name)?
+    match i.kind {
+        .Folder => c.copy_folder(from, name, to, as_name, i)?,
+        .File => c.copy_file(from, name, to, as_name, i)?,
+        .Link => c.copy_link(from, name, to, as_name, i)?,
+        .Pipe => provide { std.mem.Arena } {
+            let _ = try Sys.unlinkat(to, cstr(as_name)?, 0)
+            let _ = ok(try Sys.mknodat(to, cstr(as_name)?, 0o10000 | i.mode, 0), "create $as_name")?
+            c.own(to, as_name, i)?
+        },
+        .Other => if c.rules.swap is .Some(_) {
+            // The only device in a layer is overlayfs's sign for a deleted file.
+            provide { std.mem.Arena } { let _ = ok(try Sys.mknodat(to, cstr(as_name)?, 0o20000, 0), "create $as_name")? }
+        },
+    }
+}
+
+priv fn Copier.copy_all(mut c: Copier, from: i32, to: i32) needs { Sys, std.sys.Fs } fails { Failed } {
+    let entries = std.sys.Fs.list("/proc/self/fd/$from") ?? fail Failed { why: "cannot read a folder" }
+    if c.skip.len() == 0 {
+        for e in entries { c.copy_one(from, e.name, to, e.name)? }
+        return
+    }
+    let here = c.at.clone()
+    for e in entries {
+        c.at = if here == "" { e.name.clone() } else { "$here/${e.name}" }
+        if !c.skip.contains(c.at) { c.copy_one(from, e.name, to, e.name)? }
+    }
+    c.at = here
+}
+
+priv fn Copier.copy_folder(mut c: Copier, from: i32, name: str, to: i32, as_name: str, i: Info) needs { Sys, std.sys.Fs } fails { Failed } {
+    let source = open_at(from, name, O_DIRECTORY)?
+    defer close(source)
+    provide { std.mem.Arena } {
+        if (try Sys.mkdirat(to, cstr(as_name)?, 0o700)) is .Err(e) {
+            if e.code != std.os.EEXIST { fail Failed { why: "create $as_name: ${e.message()}" } }
+        }
+    }
+    let target = try { open_at(to, as_name, O_DIRECTORY)? } catch { _ => fail Failed { why: "cannot overwrite non-directory $as_name with directory $name" } }
+    defer close(target)
+    c.copy_all(source, target)?
+    c.finish(source, target, i)?
+}
+
+priv fn Copier.copy_file(mut c: Copier, from: i32, name: str, to: i32, as_name: str, i: Info) needs { Sys } fails { Failed } {
+    // O_NONBLOCK: a pipe that took its place must not stop us.
+    let source = open_at(from, name, 0x800)?
+    defer close(source)
+    let target = provide { std.mem.Arena } {
+        let _ = try Sys.unlinkat(to, cstr(as_name)?, 0)
+        // O_WRONLY | O_CREAT | O_EXCL
+        ok(try Sys.openat(to, cstr(as_name)?, (0xC1 | NOFOLLOW | O_CLOEXEC).to_i32(), 0o600), "create $as_name")?
+    }
+    defer close(target)
+    copy_bytes(source, target, as_name)?
+    c.finish(source, target, i)?
+}
+
+/// Copies what is left to read. Lets the file system share the blocks when it can.
+pub fn copy_bytes(from: i32, to: i32, name: str) needs { Sys } fails { Failed } {
+    while true {
+        let n = Sys.copy_file_range(from, 0, to, 0, 0x40000000, 0) ?? break
+        if n == 0 { break }
+    }
+    // Not between these two file systems, or files the kernel makes up: from here on by hand.
+    while true { if ok(try Sys.sendfile(to, from, 0, 0x40000000), "write $name")? == 0 { return } }
+}
+
+priv fn Copier.copy_link(c: Copier, from: i32, name: str, to: i32, as_name: str, i: Info) needs { Sys, std.sys.Fs } fails { Failed } {
+    let where = std.sys.Fs.read_link("/proc/self/fd/$from/$name") ?? fail Failed { why: "cannot read the link $name" }
+    provide { std.mem.Arena } {
+        let at = cstr(as_name)?
+        let _ = try Sys.unlinkat(to, at, 0)
+        let _ = ok(try Sys.symlinkat(cstr(where)?, to, at), "link $as_name")?
+    }
+    c.own(to, as_name, i)?
+}
+
+priv fn Copier.owner_of(c: Copier, i: Info) -> Owner {
+    if c.rules.swap is .Some(s) { return Owner { uid: swap(i.uid, s.uid), gid: swap(i.gid, s.gid) } }
+    c.rules.owner ?? Owner { uid: i.uid, gid: i.gid }
+}
+
+priv fn Copier.own(c: Copier, to: i32, name: str, i: Info) needs { Sys } fails { Failed } {
+    let o = c.owner_of(i)
+    let times = Times { read_s: i.changed, read_ns: i.changed_ns, changed_s: i.changed, changed_ns: i.changed_ns }
+    provide { std.mem.Arena } {
+        // AT_SYMLINK_NOFOLLOW
+        if o.uid != 0 || o.gid != 0 { let _ = ok(try Sys.fchownat(to, cstr(name)?, o.uid, o.gid, 0x100), "own $name")? }
+        let _ = try Sys.utimensat(to, cstr(name)?, times, 0x100)
+    }
+}
+
+/// In this order: a new owner takes the set-user bit and capabilities away.
+priv fn Copier.finish(mut c: Copier, from: i32, to: i32, i: Info) needs { Sys } fails { Failed } {
+    let o = c.owner_of(i)
+    let _ = ok(try Sys.fchown(to, o.uid, o.gid), "change an owner")?
+    let _ = ok(try Sys.fchmod(to, c.rules.mode ?? i.mode), "change a mode")?
+    c.copy_attributes(from, to)?
+    let _ = try Sys.futimens(to, Times { read_s: i.changed, read_ns: i.changed_ns, changed_s: i.changed, changed_ns: i.changed_ns })
+}
+
+priv fn Copier.copy_attributes(mut c: Copier, from: i32, to: i32) needs { Sys } fails { Failed } {
+    let size = (Sys.flistxattr(from, mut c.names.view_of_mut()) ?? return).to_u64()
+    let start: u64 = 0
+    for i in 0..size {
+        if c.names[i] != 0 { continue }
+        let key = std.text.from_utf8_lossy(c.names[start..i])
+        start = i + 1
+        if key.contains(".overlay.") && c.rules.swap is .None { continue }
+        provide { std.mem.Arena } {
+            let n = Sys.fgetxattr(from, cstr(key)?, mut c.value.view_of_mut()) ?? continue
+            // Not every file system or user namespace takes all of them.
+            let _ = try Sys.fsetxattr(to, cstr(key)?, c.value[0..n.to_u64()], 0)
+        }
+    }
+}
+
+priv fn open_at(dir: i32, name: str, flags: u64) -> i32 needs { Sys } fails { Failed } {
+    provide { std.mem.Arena } { ok(try Sys.openat(dir, cstr(name)?, (flags | NOFOLLOW | O_CLOEXEC).to_i32(), 0), "open $name")? }
+}

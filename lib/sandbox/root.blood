@@ -1,0 +1,255 @@
+/// Builds a container's filesystem. Every path inside it is opened with RESOLVE_IN_ROOT, so a link in an image
+/// or a volume can't lead a mount out to the host.
+namespace sandbox
+
+priv const RDONLY: u64 = 1
+priv const NOSUID: u64 = 2
+priv const NODEV: u64 = 4
+priv const NOEXEC: u64 = 8
+
+priv const MASKED: [str; 11] = [
+    "/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug",
+    "/proc/scsi", "/proc/timer_list", "/sys/devices/virtual/powercap", "/sys/firmware",
+]
+priv const FROZEN: [str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"]
+
+/// Mounts the overlay and returns a descriptor for its top folder.
+/// `top` owns its `/`: root, with the number that root has in this process's view.
+priv fn mount_overlay(p: core.Paths, c: core.Container, top: core.Owner) -> i32 needs { core.Host } fails { core.Failed } {
+    let home = p.container(c.id)
+    // A volatile mount leaves a mark in `work` that refuses the next one. The files are still right within one boot,
+    // and `work` never holds anything worth keeping between mounts.
+    let _ = try std.sys.Fs.remove_tree("$home/work")
+    let new = !(std.sys.Fs.exists("$home/upper") ?? true)
+    for dir in ["upper", "work", "merged"] { core.make_dir("$home/$dir")? }
+    // It becomes the container's `/`, which every user there has to read, whatever the caller's umask is.
+    if new {
+        provide { std.mem.Arena } {
+            let _ = core.ok(try core.Sys.chown(core.cstr("$home/upper")?, top.uid, top.gid), "chown")?
+            let _ = core.ok(try core.Sys.chmod(core.cstr("$home/upper")?, 0o755), "chmod")?
+        }
+    }
+    // Relative names: the kernel takes 4096 bytes of options at most, and splits them at ':' and ','.
+    let layers = "${p.images()}/layers"
+    core.make_dir(layers)?
+    provide { std.mem.Arena } { let _ = core.ok(try core.Sys.chdir(core.cstr(layers)?), layers)? }
+    let own = "../../containers/${c.id}"
+    // index=off, or the kernel refuses while the mount of the previous run is still going away.
+    let options = "lowerdir=${c.root},upperdir=$own/upper,workdir=$own/work,userxattr,index=off"
+    if c.auto_remove {
+        // Nobody reads these files after a crash, so fsync has nothing to protect.
+        options.push(",volatile")
+    }
+    mount("overlay", "$own/merged", "overlay", 0, options)?
+    core.open_path("$own/merged", core.O_PATH | core.O_DIRECTORY)?
+}
+
+priv fn mount(source: str, target: str, kind: str, flags: u64, data: str) needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        let _ = core.ok(try core.Sys.mount(core.cstr(source)?, core.cstr(target)?, core.cstr(kind)?, flags, core.cstr(data)?), "mount $kind")?
+    }
+}
+
+/// Opens `path` inside the new root, creating a missing folder or empty file and its parents.
+priv fn place(root: i32, path: str, dir: bool) -> i32 needs { core.Sys } fails { core.Failed } {
+    let clean = trim_slashes(path)
+    if clean == "" { return core.ok(try core.open_in(root, ".", core.O_PATH), path)? }
+    if (try core.open_in(root, clean, core.O_PATH)) is .Ok(fd) { return fd }
+    let (above, name) = match try clean.rfind("/") {
+        .Ok(i) => (clean[0..i].clone(), clean[i + 1..clean.len()].clone()),
+        .Err(_) => ("", clean.clone()),
+    }
+    let parent = place(root, above, true)?
+    defer core.close(parent)
+    provide { std.mem.Arena } {
+        // An existing name is a dangling link; the open below reports it.
+        if dir {
+            let _ = try core.Sys.mkdirat(parent, core.cstr(name)?, 0o755)
+        } else if (try core.Sys.openat(parent, core.cstr(name)?, 0x800C1, 0o644)) is .Ok(fd) {
+            core.close(fd)
+        }
+    }
+    core.ok(try core.open_in(root, clean, core.O_PATH), "create $path in the container")?
+}
+
+priv fn trim_slashes(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    while from < to && path.byte(from) == '/' { from += 1 }
+    while to > from && path.byte(to - 1) == '/' { to -= 1 }
+    path[from..to].clone()
+}
+
+/// Mounts a new filesystem of `kind` at `path` in the root.
+priv fn mount_at(root: i32, path: str, source: str, kind: str, flags: u64, data: str) needs { core.Sys } fails { core.Failed } {
+    let fd = place(root, path, true)?
+    defer core.close(fd)
+    try { mount(source, "/proc/self/fd/$fd", kind, flags, data)? } catch { e => fail core.Failed { why: "$path: ${e.why}", code: 125 } }
+}
+
+/// Makes the file or folder `source` of this process's view appear at `path` in the root, with everything mounted below it.
+priv fn bind_at(root: i32, source: str, path: str, read_only: bool) needs { core.Sys } fails { core.Failed } {
+    let fd = place(root, path, core.is_dir(source))?
+    defer core.close(fd)
+    bind_fd(fd, source, read_only)?
+}
+
+priv fn bind_fd(target: i32, source: str, read_only: bool) needs { core.Sys } fails { core.Failed } {
+    provide { std.mem.Arena } {
+        // OPEN_TREE_CLONE | AT_RECURSIVE
+        let tree = core.ok(try core.Sys.open_tree(428, -100, core.cstr(source)?, 1 | core.O_CLOEXEC | 0x8000), "mount $source")?
+        defer core.close(tree.to_i32())
+        if read_only { freeze(tree, 0x8000)? }
+        // MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH
+        let _ = core.ok(try core.Sys.move_mount(429, tree, c"", target.to_i64(), c"", 0x44), "mount $source")?
+    }
+}
+
+/// Makes the mount behind a descriptor read-only; `flags` AT_RECURSIVE takes the ones below it too.
+priv fn freeze(fd: i64, flags: u64) needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.mount_setattr(442, fd, c"", 0x1000 | flags, core.MountAttr { set: RDONLY }, 32), "make a mount read-only")?
+}
+
+/// The user's mounts, parents before children, so that /data/logs lands on top of /data.
+priv fn user_mounts(p: core.Paths, c: core.Container) -> Vec<core.Mount> {
+    let home = p.container(c.id)
+    let all: Vec<core.Mount> = [
+        core.Mount { kind: .Bind, source: "$home/resolv.conf", target: "/etc/resolv.conf" },
+        core.Mount { kind: .Bind, source: "$home/hostname", target: "/etc/hostname" },
+        core.Mount { kind: .Bind, source: "$home/hosts", target: "/etc/hosts" },
+    ]
+    for m in c.mounts { all.push(m.clone()) }
+    all.sort_by({ (a: core.Mount, b: core.Mount) -> Ordering => depth(a.target).cmp(depth(b.target)) })
+    all
+}
+
+priv fn depth(path: str) -> u64 {
+    let clean = trim_slashes(path)
+    if clean == "" { 0 } else { std.text.count(clean, "/") + 1 }
+}
+
+priv fn mount_one(p: core.Paths, root: i32, m: core.Mount) needs { core.Host } fails { core.Failed } {
+    match m.kind {
+        .Bind => {
+            if !(std.sys.Fs.exists(m.source) ?? false) { fail core.Failed { why: "bind source path does not exist: ${m.source}", code: 125 } }
+            bind_at(root, m.source, m.target, m.read_only)?
+        },
+        .Volume => bind_at(root, p.volume_data(m.source), m.target, m.read_only)?,
+        .Tmpfs => {
+            let (flags, data) = tmpfs_options(m)
+            mount_at(root, m.target, "tmpfs", "tmpfs", flags, data)?
+        },
+    }
+}
+
+/// Mounts a volume that is kept in memory where all containers find it, unless it is there already. Free for the others.
+/// The caller has entered the sandbox.
+pub fn mount_volume(p: core.Paths, v: core.Volume) needs { core.Host } fails { core.Failed } {
+    let options = (v.tmpfs ?? return).clone()
+    let lock = core.lock("${p.run}/volumes-in-memory.lock")?
+    defer core.close(lock)
+    let data = p.volume_data(v.name)
+    if (std.sys.Fs.read_text("/proc/self/mountinfo") ?? "").contains(" ${data.replace(" ", "\\040")} ") { return }
+    let (flags, text) = tmpfs_options(core.Mount { kind: .Tmpfs, target: "", options })
+    mount("tmpfs", data, "tmpfs", flags, text)?
+}
+
+pub fn unmount_volume(p: core.Paths, name: str) needs { core.Host } {
+    // MNT_DETACH. Fails for a volume that is a plain folder.
+    provide { std.mem.Arena } { let _ = try core.Sys.umount2(core.cstr(p.volume_data(name)) ?? return, 2) }
+}
+
+/// Splits Docker's tmpfs options into mount flags and what tmpfs itself reads.
+priv fn tmpfs_options(m: core.Mount) -> (u64, str) {
+    let flags = NOSUID | NODEV | NOEXEC
+    if m.read_only { flags |= RDONLY }
+    let data = "mode=1777,uid=0,gid=0"
+    for option in m.options.split(",") {
+        match option {
+            "" | "rw" | "nosuid" | "nodev" | "noexec" => {},
+            "ro" => { flags |= RDONLY },
+            "suid" => { flags &= ~NOSUID },
+            "dev" => { flags &= ~NODEV },
+            "exec" => { flags &= ~NOEXEC },
+            _ => data.push(",$option"),
+        }
+    }
+    (flags, data)
+}
+
+/// Builds the whole root and makes it this process's `/`. Runs in the container's own namespaces.
+priv fn build_root(p: core.Paths, c: core.Container) needs { core.Host } fails { core.Failed } {
+    // Nothing mounted from here on leaves this namespace.
+    mount("none", "/", "", 0x44000, "")?
+    let root = mount_overlay(p, c, core.Owner { uid: 0, gid: 0 })?
+    mount_at(root, "/proc", "proc", "proc", NOSUID | NODEV | NOEXEC, "")?
+    mount_sys(root, c)?
+    fill_dev(root, c)?
+    for m in user_mounts(p, c) { mount_one(p, root, m)? }
+
+    let _ = core.ok(try core.Sys.fchdir(root), "enter the root")?
+    // With both names the same, the old root lands on top of the new one, and detaching it uncovers the new one.
+    let _ = core.ok(try core.Sys.pivot_root(155, c".", c"."), "pivot_root")?
+    let _ = core.ok(try core.Sys.umount2(c".", 2), "detach the host's files")?
+    let _ = core.ok(try core.Sys.chdir(c"/"), "chdir /")?
+    core.close(root)
+    if !c.privileged { hide_kernel_files()? }
+    if c.read_only {
+        let top = core.open_path("/", core.O_PATH)?
+        freeze(top.to_i64(), 0)?
+        core.close(top)
+    }
+}
+
+priv fn mount_sys(root: i32, c: core.Container) needs { core.Host } fails { core.Failed } {
+    let flags = NOSUID | NODEV | NOEXEC | (if c.privileged { 0 } else { RDONLY })
+    let borrowed = c.keep_id is .Some(_) && c.network_mode.starts_with("container:")
+    if c.network_mode == "host" || borrowed {
+        // Only the owner of a network namespace may mount its sysfs. The host's isn't ours, and with users of its own
+        // a container owns no other's either.
+        bind_at(root, "/sys", "/sys", true)?
+        // It brought the host's cgroups along, and the kernel won't mount cgroup2 straight on top of cgroup2.
+        mount_at(root, "/sys/fs/cgroup", "tmpfs", "tmpfs", flags, "")?
+    } else {
+        mount_at(root, "/sys", "sysfs", "sysfs", flags, "")?
+    }
+    mount_at(root, "/sys/fs/cgroup", "cgroup", "cgroup2", flags, "")?
+}
+
+priv fn fill_dev(root: i32, c: core.Container) needs { core.Host } fails { core.Failed } {
+    mount_at(root, "/dev", "tmpfs", "tmpfs", NOSUID, "mode=755,size=65536k,uid=0,gid=0")?
+    for name in ["null", "zero", "full", "random", "urandom", "tty"] { bind_at(root, "/dev/$name", "/dev/$name", false)? }
+    mount_at(root, "/dev/pts", "devpts", "devpts", NOSUID | NOEXEC, "newinstance,ptmxmode=0666,mode=0620,gid=5")?
+    mount_at(root, "/dev/shm", "shm", "tmpfs", NOSUID | NODEV | NOEXEC, "mode=1777,size=${c.shm_size}")?
+    mount_at(root, "/dev/mqueue", "mqueue", "mqueue", NOSUID | NODEV | NOEXEC, "")?
+    let dev = place(root, "/dev", true)?
+    defer core.close(dev)
+    provide { std.mem.Arena } {
+        for (to, name) in [("pts/ptmx", "ptmx"), ("/proc/self/fd", "fd"), ("/proc/self/fd/0", "stdin"), ("/proc/self/fd/1", "stdout"),
+            ("/proc/self/fd/2", "stderr"), ("/proc/kcore", "core")] {
+            let _ = core.ok(try core.Sys.symlinkat(core.cstr(to)?, dev, core.cstr(name)?), "/dev/$name")?
+        }
+    }
+    for spec in c.devices {
+        // host[:container[:permissions]]
+        let parts: Vec<str> = [x.clone() for x in spec.split(":")]
+        bind_at(root, parts[0], if parts.len() > 1 { parts[1] } else { parts[0] }, false)?
+    }
+}
+
+/// Files of the kernel that say too much about the host or change it. Runs with the container's root as `/`.
+priv fn hide_kernel_files() needs { core.Host } fails { core.Failed } {
+    for path in MASKED {
+        if core.is_dir(path) {
+            mount("tmpfs", path, "tmpfs", RDONLY | NOSUID | NODEV | NOEXEC, "size=0")?
+        } else if (try core.open_path(path, core.O_PATH)) is .Ok(fd) {
+            bind_fd(fd, "/dev/null", false)?
+            core.close(fd)
+        }
+    }
+    for path in FROZEN {
+        let fd = core.open_path(path, core.O_PATH) ?? continue
+        bind_fd(fd, path, true)?
+        core.close(fd)
+    }
+}

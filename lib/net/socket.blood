@@ -1,0 +1,60 @@
+/// Socket addresses the way the kernel lays them out.
+namespace net
+
+const INET: i32 = 2
+const INET6: i32 = 10
+const STREAM: i32 = 0x80801 // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+const DATAGRAM: i32 = 0x80802
+
+struct Address { raw: core.SockAddr, len: u32 }
+
+fn address(ip: u32, port: u64) -> Address {
+    let a = core.SockAddr { bytes: [0; 128] }
+    a.bytes[0] = INET.to_u8()
+    a.bytes[2] = (port >> 8).to_u8()
+    a.bytes[3] = (port & 255).to_u8()
+    for i in 0..4 { a.bytes[4 + i] = (ip >> (24 - i * 8).to_u32()).to_u8() }
+    Address { raw: a, len: 16 }
+}
+
+/// `::` or, with `last` 1, `::1`.
+fn address6(last: u8, port: u64) -> Address {
+    let a = address(0, port)
+    a.raw.bytes[0] = INET6.to_u8()
+    a.raw.bytes[23] = last
+    a.len = 28
+    a
+}
+
+fn port_of(a: core.SockAddr) -> u64 { (a.bytes[2].to_u64() << 8) | a.bytes[3].to_u64() }
+
+/// Opens a socket on an address, listening if it's TCP.
+fn open_on(kind: i32, a: Address) -> i32 needs { core.Sys } fails { std.os.Errno } {
+    let fd = core.Sys.socket(a.raw.bytes[0].to_i32(), kind, 0)?
+    if (try open_socket(fd, kind, a)) is .Err(e) {
+        core.close(fd)
+        fail e.clone()
+    }
+    fd
+}
+
+priv fn open_socket(fd: i32, kind: i32, a: Address) needs { core.Sys } fails { std.os.Errno } {
+    // SOL_SOCKET, SO_REUSEADDR: the last user's closed connections don't hold a TCP port back. For UDP it would let two in.
+    if kind == STREAM { set(fd, 1, 2)? }
+    let _ = core.Sys.bind(fd, a.raw, a.len)?
+    if kind == STREAM { let _ = core.Sys.listen(fd, 4096)? }
+}
+
+fn set(fd: i32, level: i32, option: i32) needs { core.Sys } fails { std.os.Errno } {
+    let _ = core.Sys.setsockopt(fd, level, option, core.CInt { value: 1 }, 4)?
+}
+
+/// The next connection of a listening socket, if one waits.
+pub fn accept(fd: i32) -> Option<i32> needs { core.Sys } {
+    let from = core.SockAddr { bytes: [0; 128] }
+    let len = core.CInt { value: 128 }
+    match try core.Sys.accept4(fd, mut from, mut len, 0x80800) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}

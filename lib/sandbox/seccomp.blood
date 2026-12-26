@@ -1,0 +1,105 @@
+/// Docker's default system call filter (moby's seccomp/default.json, July 2026) for x86-64, as kernel instructions.
+namespace sandbox
+
+/// Calls everyone may make: first and last number of each run.
+priv const ALLOWED: [(u32, u32); 34] = [
+    (0, 40), (42, 52), (54, 55), (57, 102), (104, 133), (137, 138), (140, 152), (154, 154), (157, 160), (162, 162),
+    (186, 211), (213, 226), (228, 235), (240, 245), (247, 247), (251, 255), (257, 271), (273, 278), (280, 297), (299, 299),
+    (301, 303), (305, 307), (309, 311), (314, 319), (322, 322), (324, 335), (424, 424), (434, 434), (436, 437), (439, 439),
+    (441, 441), (444, 449), (451, 458), (462, 466),
+]
+
+/// Calls that need a capability, by capability number.
+priv const WITH_CAPABILITY: [(u32, u32); 50] = [
+    (2, 304),
+    (16, 175), (16, 176), (16, 313),
+    (17, 172), (17, 173),
+    (18, 161),
+    (19, 101), (19, 310), (19, 311), (19, 312), (19, 438), (19, 440),
+    (20, 163),
+    (21, 56), (21, 103), (21, 165), (21, 166), (21, 170), (21, 171), (21, 179), (21, 212), (21, 272), (21, 298), (21, 300),
+    (21, 308), (21, 321), (21, 428), (21, 429), (21, 430), (21, 431), (21, 432), (21, 433), (21, 435), (21, 442), (21, 443),
+    (21, 459), (21, 460), (21, 461),
+    (22, 169),
+    (23, 237), (23, 238), (23, 239), (23, 450),
+    (25, 164), (25, 227),
+    (26, 153),
+    (34, 103),
+    (38, 298),
+    (39, 321),
+]
+
+/// Address families and personalities the profile names.
+priv const FAMILIES: [(u32, u32); 9] = [
+    (0, 2), (7, 10), (13, 18), (21, 22), (24, 24), (26, 33), (35, 36), (39, 39), (41, 45),
+]
+priv const PAIR_FAMILIES: [(u32, u32); 2] = [(1, 1), (30, 30)]
+priv const PERSONALITIES: [(u32, u32); 5] = [(0, 0), (8, 8), (0x20000, 0x20000), (0x20008, 0x20008), (0xFFFFFFFF, 0xFFFFFFFF)]
+
+priv const ALLOW: u32 = 0x7FFF0000
+/// SECCOMP_RET_ERRNO with EPERM, and with ENOSYS.
+priv const REFUSE: u32 = 0x50001
+priv const MISSING: u32 = 0x50026
+priv const LAST_KNOWN: u32 = 471
+
+priv fn load(at: u32) -> core.Bpf { core.Bpf { code: 0x20, k: at } }
+priv fn give(result: u32) -> core.Bpf { core.Bpf { code: 0x06, k: result } }
+/// Skips `no` instructions unless the loaded value equals `k`.
+priv fn equal(k: u32, no: u8) -> core.Bpf { core.Bpf { code: 0x15, no, k } }
+
+/// Allows if the loaded value is in the run.
+priv fn allow_run(mut out: Vec<core.Bpf>, run: (u32, u32)) {
+    out.push(core.Bpf { code: 0x35, no: 2, k: run.0 })
+    out.push(core.Bpf { code: 0x25, yes: 1, k: run.1 })
+    out.push(give(ALLOW))
+}
+
+/// For one call, allows only these values of its first argument.
+priv fn argument(mut out: Vec<core.Bpf>, call: u32, runs: [(u32, u32)]) {
+    out.push(equal(call, (runs.len() * 3 + 2).to_u8()))
+    out.push(load(16))
+    for r in runs { allow_run(mut out, r) }
+    out.push(give(REFUSE))
+}
+
+priv fn filter(caps: u64) -> Vec<core.Bpf> {
+    let out: Vec<core.Bpf> = []
+    // Another architecture has other numbers for the same calls, so none of its calls pass.
+    out.push(load(4))
+    out.push(equal(0xC000003E, 1))
+    out.push(core.Bpf { code: 0x05, k: 1 })
+    out.push(give(MISSING))
+    out.push(load(0))
+    if !has(caps, 21) {
+        // clone without new namespaces. clone3 hides its flags behind a pointer; ENOSYS makes libc use clone.
+        out.push(equal(56, 4))
+        out.push(load(16))
+        out.push(core.Bpf { code: 0x45, no: 1, k: 0x7E020000 })
+        out.push(give(REFUSE))
+        out.push(give(ALLOW))
+        out.push(equal(435, 1))
+        out.push(give(MISSING))
+    }
+    argument(mut out, 41, FAMILIES[0..9])
+    argument(mut out, 53, PAIR_FAMILIES[0..2])
+    argument(mut out, 135, PERSONALITIES[0..5])
+    for r in ALLOWED { allow_run(mut out, r) }
+    for (cap, call) in WITH_CAPABILITY { if has(caps, cap.to_u64()) { allow_run(mut out, (call, call)) } }
+    // Newer than the list: programs fall back when a call is missing, but give up when it's forbidden.
+    out.push(core.Bpf { code: 0x25, no: 1, k: LAST_KNOWN })
+    out.push(give(MISSING))
+    out.push(give(REFUSE))
+    out
+}
+
+priv fn has(caps: u64, cap: u64) -> bool { (caps >> cap) & 1 == 1 }
+
+/// Puts the filter on this process and everything it starts. Needs CAP_SYS_ADMIN or no_new_privs.
+priv fn install_filter(caps: u64) needs { core.Sys } fails { core.Failed } {
+    let code = filter(caps)
+    let bytes = code.len() * 8
+    // MAP_PRIVATE | MAP_ANONYMOUS, readable and writable
+    let at = core.Sys.mmap(0, bytes, 3, 0x22, -1, 0)
+    core.Sys.copy_bpf(at, code, bytes)
+    let _ = core.ok(try core.Sys.seccomp(317, 1, 0, core.BpfProgram { len: code.len(), at }), "install the system call filter")?
+}

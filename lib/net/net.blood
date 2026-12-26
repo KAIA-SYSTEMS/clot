@@ -1,0 +1,347 @@
+/// Networks: one bridge each, in the engine network namespace. There is no firewall. A bridge's traffic is looked up in
+/// a routing table of its own, which knows that network and the way out, and nothing about the other networks.
+namespace net
+
+/// Picks a free /16 from 172.18.0.0 up when `subnet` is empty and saves the record. The bridge appears on first use.
+pub fn create(p: core.Paths, name: str, subnet: str, internal: bool, labels: Map<str, str>) -> core.Network needs { core.Host } fails { core.Failed } {
+    if name == "host" || name == "none" || !plain_name(name) { fail core.Failed { why: "invalid network name: $name" } }
+    core.make_dir(p.run)?
+    let lock = core.lock("${p.run}/networks.lock")?
+    defer core.close(lock)
+    let all = core.networks(p)
+    for n in all { if n.name == name { fail core.Failed { why: "network with name $name already exists" } } }
+    let s = if subnet == "" { free_subnet(all)? } else {
+        let wanted = parse_subnet(subnet) ?? fail core.Failed { why: "invalid subnet $subnet" }
+        if taken(wanted, all) { fail core.Failed { why: "invalid pool request: Pool overlaps with other one on this address space" } }
+        wanted
+    }
+    let n = core.Network {
+        id: core.new_id()?, name: name.clone(), created: std.sys.Clock.wall().ns.to_u64(), subnet: "${show_ip(s.base)}/${s.prefix}",
+        gateway: show_ip(s.base + 1), internal, labels: labels.clone(),
+    }
+    core.save_network(p, n)?
+    n
+}
+
+/// It becomes a file name, so the rules are Docker's for containers.
+priv fn plain_name(name: str) -> bool {
+    if name == "" || name.len() > 200 || name.starts_with(".") || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !fine { return false }
+    }
+    true
+}
+
+priv fn taken(s: Subnet, all: Vec<core.Network>) -> bool {
+    for n in all { if parse_subnet(n.subnet) is .Some(other) { if overlap(s, other) { return true } } }
+    false
+}
+
+priv fn free_subnet(all: Vec<core.Network>) -> Subnet needs { std.sys.Fs } fails { core.Failed } {
+    let host = host_routes()
+    let tries: Vec<Subnet> = []
+    // 172.18.0.0/16 to 172.31.0.0/16, then 192.168.0.0/20 and up, as Docker does.
+    for i in 18u32..32 { tries.push(Subnet { base: 0xAC000000 | (i << 16), prefix: 16 }) }
+    for i in 0u32..16 { tries.push(Subnet { base: 0xC0A80000 | (i << 12), prefix: 20 }) }
+    for i in 0u32..256 { tries.push(Subnet { base: 0x0A000000 | (i << 16), prefix: 16 }) }
+    for s in tries {
+        if taken(s, all) { continue }
+        let clash = false
+        for h in host { if overlap(s, h) { clash = true } }
+        if !clash { return s }
+    }
+    fail core.Failed { why: "could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network" }
+}
+
+/// Finds a network by name, id or unique start of an id. "bridge", the default one, is created when first asked for.
+pub fn find(p: core.Paths, given: str) -> core.Network needs { core.Host } fails { core.Failed } {
+    let all = core.networks(p)
+    for n in all { if n.name == given || n.id == given { return n.clone() } }
+    if given == "bridge" { return default_network(p)? }
+    let hits: Vec<core.Network> = [n.clone() for n in all if given != "" && n.id.starts_with(given)]
+    if hits.len() == 1 { return hits[0].clone() }
+    fail core.Failed { why: "network $given not found" }
+}
+
+priv fn default_network(p: core.Paths) -> core.Network needs { core.Host } fails { core.Failed } {
+    if (try create(p, "bridge", "172.17.0.0/16", false, Map.new())) is .Ok(n) { return n.clone() }
+    // Someone else was faster.
+    for n in core.networks(p) { if n.name == "bridge" { return n.clone() } }
+    fail core.Failed { why: "cannot create the default network", code: 125 }
+}
+
+/// Refuses while a running container is attached.
+pub fn remove(p: core.Paths, name: str) needs { core.Host } fails { core.Failed } {
+    if find(p, name)?.name == "bridge" { fail core.Failed { why: "bridge is a pre-defined network and cannot be removed" } }
+    let (n, lock) = find_and_lock(p, name)?
+    defer core.close(lock)
+    let users: Vec<str> = []
+    for e in (std.sys.Fs.list(leases(p, n.name)) ?? []) {
+        let id = std.sys.Fs.read_text("${leases(p, n.name)}/${e.name}") ?? continue
+        if id == "" || !core.alive(p, id) { continue }
+        let c = core.load_container(p, id) ?? continue
+        users.push("name:\"${c.name}\" id:\"${core.short(id)}\"")
+    }
+    if users.len() > 0 { fail core.Failed { why: "error while removing network: network ${n.name} has active endpoints (${std.text.join(users, ", ")})" } }
+    let bridge = bridge_name(n)
+    let pid = sandbox.holder(p)?
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try drop_bridge(pid, bridge)) }
+    side.result()?
+    try { std.sys.Fs.remove("${p.root}/networks/${n.name}")? } catch { _ => fail core.Failed { why: "network ${n.name} not found" } }
+    let _ = try std.sys.Fs.remove_tree(leases(p, n.name))
+}
+
+/// The network and its lock, which is held while its bridge, its addresses or its record change.
+priv fn find_and_lock(p: core.Paths, given: str) -> (core.Network, i32) needs { core.Host } fails { core.Failed } {
+    loop {
+        let n = find(p, given)?
+        core.make_dir(leases(p, n.name))?
+        let lock = core.lock("${p.run}/net/.${n.name}.lock")?
+        // While this waited, it may have been removed, and another one of that name made.
+        for now in core.networks(p) { if now.id == n.id { return (n, lock) } }
+        core.close(lock)
+    }
+}
+
+priv fn bridge_name(n: core.Network) -> str { "br-${n.id[0..12]}" }
+
+/// One cable: an address on one network, and the interface name inside the container.
+struct Cable { network: core.Network, ip: u32, inside: str, outside: str }
+
+pub struct Attached { endpoints: Vec<core.Endpoint>, names: Names }
+
+/// Connects a container that is waiting at its gate, following `network_mode` and `networks`.
+/// The caller serves `names` for as long as the container runs.
+pub fn attach(p: core.Paths, c: core.Container, pid: i32) -> Attached needs { core.Host } fails { core.Failed } {
+    if c.network_mode != "bridge" { return Attached { endpoints: [], names: Names.none() } }
+    let cables: Vec<Cable> = []
+    let made = try plug_in(p, c, pid, mut cables)
+    let ends: Vec<core.Endpoint> = [endpoint(cable) for cable in cables]
+    if made is .Err(e) {
+        detach(p, c, ends)
+        fail e.clone()
+    }
+    let names = made?
+    let lines = ""
+    for e in ends { lines.push("${e.ip}\t${c.hostname}\n") }
+    append("${p.container(c.id)}/hosts", lines)?
+    Attached { endpoints: ends, names }
+}
+
+priv fn plug_in(p: core.Paths, c: core.Container, pid: i32, mut cables: Vec<Cable>) -> Names needs { core.Host } fails { core.Failed } {
+    let engine = sandbox.holder(p)?
+    for a in wanted(c) {
+        let (n, lock) = find_and_lock(p, a.network)?
+        defer core.close(lock)
+        let i = cables.len()
+        cables.push(Cable { ip: lease(p, n, c.id, a.ip)?, network: n, inside: "eth$i", outside: "v$pid-$i" })
+        let out = !cables[i].network.internal && way_out(p)?
+        // Under the lock, so that nobody meets a bridge that is only half there.
+        let side = core.split()?
+        if side.pid == 0 { side.finish(try raise_bridge(engine, cables[i].network, out)) }
+        side.result()?
+    }
+    let names = Names { out: core.raise(core.ok(try core.Sys.socket(INET, DATAGRAM, 0), "socket")?)? }
+    // The child shares this process's descriptors, so the sockets it opens in the container are ours to keep.
+    let args = core.CloneArgs { flags: 0x400, exit_signal: 17 } // CLONE_FILES
+    let ends = core.pipe()?
+    let child = core.ok(try core.Sys.clone3(435, args, 88), "clone")?.to_i32()
+    if child == 0 {
+        let word = match try connect(engine, pid, cables, wants_host(c)) {
+            .Ok(s) => "${s.a} ${s.b}",
+            .Err(e) => e.why,
+        }
+        let _ = try core.write_all(ends.b, std.bytes.of_str(word))
+        core.Sys.exit_now(0)
+    }
+    let _ = core.wait_for(child)?
+    core.close(ends.b)
+    let word = core.read_up_to(ends.a, 65536)?
+    core.close(ends.a)
+    let numbers = word.split_once(" ") ?? fail core.Failed { why: "the network helper died", code: 125 }
+    names.udp = (std.text.parse_i64(numbers.before) ?? -1).to_i32()
+    names.tcp = (std.text.parse_i64(numbers.after) ?? -1).to_i32()
+    if names.udp < 0 || names.tcp < 0 {
+        names.close()
+        fail core.Failed { why: word, code: 125 }
+    }
+    names
+}
+
+/// Services that listen on this computer's loopback only are for containers that ask for them, with `host-gateway`.
+priv fn wants_host(c: core.Container) -> bool {
+    for line in c.extra_hosts { if line.ends_with("host-gateway") { return true } }
+    false
+}
+
+priv fn wanted(c: core.Container) -> Vec<core.Attachment> { if c.networks.len() > 0 { c.networks.clone() } else { [core.Attachment { network: "bridge" }] } }
+
+priv fn endpoint(c: Cable) -> core.Endpoint {
+    let s = parse_subnet(c.network.subnet) ?? Subnet { base: 0, prefix: 0 }
+    core.Endpoint { network: c.network.name.clone(), ip: show_ip(c.ip), mac: show_mac(c.ip), gateway: c.network.gateway.clone(), prefix: s.prefix }
+}
+
+/// Docker's: 02:42 and then the address.
+priv fn mac(ip: u32) -> [u8; 6] { [2, 0x42, (ip >> 24).to_u8(), (ip >> 16).to_u8(), (ip >> 8).to_u8(), ip.to_u8()] }
+priv fn show_mac(ip: u32) -> str {
+    let parts: Vec<str> = []
+    for b in mac(ip) { parts.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    std.text.join(parts, ":")
+}
+
+/// Gives the addresses back. The interfaces went away with the container's namespace.
+pub fn detach(p: core.Paths, c: core.Container, endpoints: Vec<core.Endpoint>) needs { core.Host } {
+    for e in endpoints {
+        let path = "${leases(p, e.network)}/${e.ip}"
+        if (std.sys.Fs.read_text(path) ?? "") == c.id { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// Makes sure the network's bridge is up and has its routes.
+priv fn raise_bridge(engine: i32, n: core.Network, out: bool) needs { core.Host } fails { core.Failed } {
+    join_network(engine)?
+    let name = bridge_name(n)
+    let nl = open_netlink()?
+    let index = index_of(name)
+    if index == 0 { index = new_bridge(nl, n, name)? }
+    if !out { return }
+    // Again each time: pasta may have started, or started over, after the bridge.
+    let m = message(24, REPLACE)
+    route_header(mut m, 0, 0, 4, 0, 1)
+    attribute_u32(mut m, 15, table_of(index))
+    attribute_ip(mut m, 5, TAP_GATEWAY)
+    attribute_u32(mut m, 4, index_of(TAP))
+    core.ok(try send(nl, move m), "route network ${n.name} to the outside")?
+}
+
+/// A routing table per bridge, away from the kernel's own 253 to 255.
+priv fn table_of(index: u32) -> u32 { 1000 + index }
+
+priv fn new_bridge(nl: i32, n: core.Network, name: str) -> u32 needs { core.Host } fails { core.Failed } {
+    let s = parse_subnet(n.subnet) ?? fail core.Failed { why: "network ${n.name} has a bad subnet: ${n.subnet}", code: 125 }
+    core.put("/proc/sys/net/ipv4/ip_forward", "1")?
+    let m = message(16, CREATE)
+    link_header(mut m, 0, true)
+    attribute_name(mut m, 3, name)
+    // Without one of its own a bridge takes a port's, which changes as containers come and go. The others then
+    // keep sending to the old one, and their connections hang for seconds.
+    attribute(mut m, 1, mac(parse_ip(n.gateway) ?? 0))
+    attribute_u32(mut m, 4, MTU)
+    let info = nested(mut m, 18)
+    attribute(mut m, 1, std.bytes.of_str("bridge"))
+    end_nested(mut m, info)
+    core.ok(try send(nl, move m), "create bridge $name")?
+    let index = index_of(name)
+    set_address(nl, index, parse_ip(n.gateway) ?? 0, s.prefix)?
+
+    // What comes in from this bridge only ever sees this table.
+    let rule = message(32, CREATE)
+    route_header(mut rule, 0, 0, 0, 0, 1)
+    attribute_name(mut rule, 3, name)
+    attribute_u32(mut rule, 15, table_of(index))
+    core.ok(try send(nl, move rule), "add a routing rule for $name")?
+    let own = message(24, REPLACE)
+    route_header(mut own, s.prefix.to_u8(), 0, 4, 253, 1)
+    attribute_u32(mut own, 15, table_of(index))
+    attribute_ip(mut own, 1, s.base)
+    attribute_u32(mut own, 4, index)
+    core.ok(try send(nl, move own), "route $name")?
+    // Without a way out: unreachable, instead of falling through to the next table. A real default route replaces it by priority.
+    let nowhere = message(24, REPLACE)
+    route_header(mut nowhere, 0, 0, 4, 0, 7)
+    attribute_u32(mut nowhere, 15, table_of(index))
+    attribute_u32(mut nowhere, 6, 4000)
+    core.ok(try send(nl, move nowhere), "close off $name")?
+    index
+}
+
+/// pasta moves whole streams rather than packets, so big ones save work.
+priv const MTU: u32 = 65520
+
+priv fn set_address(nl: i32, index: u32, ip: u32, prefix: u64) needs { core.Sys } fails { core.Failed } {
+    let m = message(20, CREATE)
+    for b in [2u8, prefix.to_u8(), 0, 0] { m.push_byte(b) }
+    m.push_u32_le(index)
+    attribute_ip(mut m, 2, ip)
+    attribute_ip(mut m, 1, ip)
+    // The broadcast address, which some programs look up.
+    attribute_ip(mut m, 4, ip | ~mask(prefix))
+    core.ok(try send(nl, move m), "set address ${show_ip(ip)}")?
+}
+
+priv fn drop_bridge(engine: i32, name: str) needs { core.Host } fails { core.Failed } {
+    join_network(engine)?
+    let index = index_of(name)
+    if index == 0 { return }
+    let nl = open_netlink()?
+    let rule = message(33, REQUEST)
+    route_header(mut rule, 0, 0, 0, 0, 1)
+    attribute_name(mut rule, 3, name)
+    attribute_u32(mut rule, 15, table_of(index))
+    let _ = try send(nl, move rule)
+    let nowhere = message(25, REQUEST)
+    route_header(mut nowhere, 0, 0, 4, 0, 7)
+    attribute_u32(mut nowhere, 15, table_of(index))
+    let _ = try send(nl, move nowhere)
+    let m = message(17, REQUEST)
+    link_header(mut m, index, false)
+    core.ok(try send(nl, move m), "delete bridge $name")?
+}
+
+/// Lays every cable: one end on the bridge, the other as eth0, eth1 ... in the container.
+/// Returns the container's name server sockets, UDP and TCP. Everything else it opens must be closed: see `plug_in`.
+priv fn connect(engine: i32, pid: i32, cables: Vec<Cable>, host: bool) -> core.Pair needs { core.Host } fails { core.Failed } {
+    // Opened first: after joining the engine's namespace, the container's is still reachable by its descriptor.
+    let container = core.open_path("/proc/$pid/ns/net", 0)?
+    defer core.close(container)
+    join_network(engine)?
+    let nl = open_netlink()?
+    defer core.close(nl)
+    for c in cables {
+        let m = message(16, CREATE)
+        link_header(mut m, 0, true)
+        attribute_name(mut m, 3, c.outside)
+        attribute_u32(mut m, 4, MTU)
+        attribute_u32(mut m, 10, index_of(bridge_name(c.network)))
+        let info = nested(mut m, 18)
+        attribute(mut m, 1, std.bytes.of_str("veth"))
+        let data = nested(mut m, 2)
+        let peer = nested(mut m, 1)
+        link_header(mut m, 0, false)
+        attribute_name(mut m, 3, c.inside)
+        attribute(mut m, 1, mac(c.ip))
+        attribute_u32(mut m, 4, MTU)
+        attribute_u32(mut m, 28, container.to_u32())
+        for at in [peer, data, info] { end_nested(mut m, at) }
+        core.ok(try send(nl, move m), "connect to network ${c.network.name}")?
+    }
+    let _ = core.ok(try core.Sys.setns(container, 0x40000000), "join the container's network")?
+    let own = open_netlink()?
+    defer core.close(own)
+    let routed = false
+    for c in cables {
+        let index = index_of(c.inside)
+        set_address(own, index, c.ip, (parse_subnet(c.network.subnet) ?? Subnet { base: 0, prefix: 16 }).prefix)?
+        let up = message(16, REQUEST)
+        link_header(mut up, index, true)
+        core.ok(try send(own, move up), "bring up ${c.inside}")?
+        if c.network.internal || routed { continue }
+        let m = message(24, CREATE)
+        route_header(mut m, 0, 254, 3, 0, 1)
+        attribute_ip(mut m, 5, parse_ip(c.network.gateway) ?? 0)
+        attribute_u32(mut m, 4, index)
+        core.ok(try send(own, move m), "set the default route")?
+        routed = true
+    }
+    if !host {
+        // RTN_UNREACHABLE. A container can't change it back: that takes CAP_NET_ADMIN.
+        let m = message(24, CREATE)
+        route_header(mut m, 32, 254, 3, 0, 7)
+        attribute_ip(mut m, 1, parse_ip(HOST_IP) ?? 0)
+        core.ok(try send(own, move m), "close the way to this computer")?
+    }
+    core.Pair { a: core.raise(open_name_server(DATAGRAM)?)?, b: core.raise(open_name_server(STREAM)?)? }
+}

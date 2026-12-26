@@ -1,0 +1,111 @@
+/// The functions Docker adds to templates, and Go's own.
+namespace tmpl
+
+fn call(name: str, args: Vec<std.json.Value>) -> std.json.Value fails { core.Failed } {
+    let least: u64 = match name { "print" | "println" => 0, "join" | "split" | "truncate" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "slice" | "pad" => 2, _ => 1 }
+    if args.len() < least { fail wrong("wrong number of args for $name: want $least got ${args.len()}") }
+    match name {
+        "json" => text(std.json.encode(args[0])),
+        "len" => std.json.Value.from_u64(args[0].len()),
+        "not" => .Bool { value: !truth(args[0]) },
+        "upper" => text(show(args[0]).upper()),
+        "lower" => text(show(args[0]).lower()),
+        "title" => text(title(show(args[0]))),
+        "print" => text(std.text.join(shown(args), "")),
+        "println" => text("${std.text.join(shown(args), " ")}\n"),
+        "printf" => text(printf(show(args[0]), args.slice(1, args.len()))?),
+        "join" => text(std.text.join(shown(items_of(args[0])?), show(args[1]))),
+        "split" => { let parts: Vec<std.json.Value> = [text(s.clone()) for s in show(args[0]).split(show(args[1]))]; .List { items: parts.items } },
+        "truncate" => { let s = show(args[0]); text(s[0..s.floor_char_boundary(std.num.min(s.len(), whole(args[1])?))].clone()) },
+        "pad" => text("${" ".repeat(whole(args[1])?)}${show(args[0])}${" ".repeat(if args.len() > 2 { whole(args[2])? } else { 0 })}"),
+        "index" => index(args)?,
+        "slice" => slice(args)?,
+        "eq" => { for a in args.slice(1, args.len()) { if show(a) == show(args[0]) { return .Bool { value: true } } }; .Bool { value: false } },
+        "ne" => .Bool { value: show(args[0]) != show(args[1]) },
+        "lt" => .Bool { value: compare(args[0], args[1]) is .Less },
+        "ge" => .Bool { value: !(compare(args[0], args[1]) is .Less) },
+        "gt" => .Bool { value: compare(args[0], args[1]) is .Greater },
+        "le" => .Bool { value: !(compare(args[0], args[1]) is .Greater) },
+        _ => fail bad("function \"$name\" not defined"),
+    }
+}
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn shown(args: Vec<std.json.Value>) -> Vec<str> { [show(a) for a in args] }
+
+priv fn title(s: str) -> str { if s == "" || s.byte(0) >= 128 { s.clone() } else { "${s[0..1].upper()}${s[1..s.len()]}" } }
+
+priv fn whole(v: std.json.Value) -> u64 fails { core.Failed } { v.as_u64() ?? fail wrong("${show(v)} is not a number") }
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> fails { core.Failed } {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(items.get(i).clone()) } },
+        .Null => (),
+        _ => fail wrong("${show(v)} is not a list"),
+    }
+    out
+}
+
+/// `index map "a" "b"` goes one level down for each argument.
+priv fn index(args: Vec<std.json.Value>) -> std.json.Value fails { core.Failed } {
+    let v = args[0].clone()
+    for key in args.slice(1, args.len()) {
+        if v is .List { .. } {
+            let i = whole(key)?
+            v = v.at(i) ?? fail wrong("error calling index: index out of range: $i")
+        } else if v is .Object { .. } {
+            // An unknown key of the user's own map, which holds text or lists.
+            v = v.get(show(key)) ?? text("")
+        } else { fail wrong("error calling index: index of untyped nil") }
+    }
+    v
+}
+
+priv fn slice(args: Vec<std.json.Value>) -> std.json.Value fails { core.Failed } {
+    let from = whole(args[1])?
+    let to = if args.len() > 2 { whole(args[2])? } else { args[0].len() }
+    if from > to || to > args[0].len() { fail wrong("error calling slice: index out of range: $to") }
+    if args[0] is .Str { value } {
+        let part = value[value.floor_char_boundary(from)..value.floor_char_boundary(to)].clone()
+        return text(part)
+    }
+    .List { items: items_of(args[0])?.slice(from, to).items }
+}
+
+priv fn compare(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a.as_f64() is .Some(x) { if b.as_f64() is .Some(y) { return if x < y { .Less } else if x > y { .Greater } else { .Equal } } }
+    show(a).cmp(show(b))
+}
+
+priv fn printf(format: str, args: Vec<std.json.Value>) -> str fails { core.Failed } {
+    let out = ""
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < format.len() {
+        let mark = format.find_from("%", at) ?? format.len()
+        out.push(format[at..mark])
+        if mark == format.len() { break }
+        let end = mark + 1
+        while end < format.len() && (std.text.is_ascii_digit(format.byte(end)) || format.byte(end) == '-') { end += 1 }
+        if end == format.len() { fail wrong("printf: incomplete %") }
+        at = end + 1
+        if format.byte(end) == '%' { out.push("%"); continue }
+        if next == args.len() { fail wrong("printf: missing argument") }
+        let value = match format.byte(end) {
+            's' | 'v' | 'd' | 't' => show(args[next]),
+            'q' => std.json.encode(show(args[next])),
+            _ => fail wrong("printf: only %s, %v, %d, %t and %q are known"),
+        }
+        out.push(padded(value, format[mark + 1..end]))
+        next += 1
+    }
+    out
+}
+
+/// `width` as in `%-10s`: on the left with a minus, else on the right.
+priv fn padded(value: str, width: str) -> str {
+    let n = std.text.parse_u64(std.text.strip_prefix(width, "-") ?? width.clone()) ?? 0
+    let space = " ".repeat(if n > value.len() { n - value.len() } else { 0 })
+    if width.starts_with("-") { "$value$space" } else { "$space$value" }
+}

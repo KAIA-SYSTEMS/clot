@@ -1,0 +1,86 @@
+/// Talks to image registries. Connections are kept open between requests, since opening one costs three round trips.
+namespace images
+
+struct Registry { endpoint: str, repo: str, basic: str, token: str = "" }
+
+priv const ACCEPT: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+fn connect(n: Name) -> Registry needs { core.Host } {
+    let home = std.sys.Env.var("DOCKER_CONFIG") ?? "${std.sys.Env.var("HOME") ?? ""}/.docker"
+    // No file, no login for this registry, or one kept in a program: ask without.
+    let basic = if std.sys.Fs.exists("$home/config.json") ?? false { bpack.registry_auth("$home/config.json", n.host, n.repo) ?? "" } else { "" }
+    let host = if n.host == "docker.io" { "registry-1.docker.io" } else { n.host.clone() }
+    let own = host.starts_with("localhost:") || host.starts_with("127.0.0.1:")
+    Registry { endpoint: "${if own { "http" } else { "https" }}://$host", repo: n.repo.clone(), basic }
+}
+
+/// Plain HTTP and private addresses only for a registry on this computer.
+fn Registry.policy(r: Registry) -> http.ClientReactorConfig {
+    let own = r.endpoint.starts_with("http://")
+    http.ClientReactorConfig { allow_http: own, allow_private_ips: own }
+}
+
+/// A big layer over a slow line takes as long as it takes; only a server that says nothing for half a minute is given up on.
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { total_ms: 86400000 }
+
+/// Opens a manifest or blob for reading. `why` in the failure ends with the status the registry gave.
+fn Registry.open(mut r: Registry, kind: str, what: str, limit: u64) -> http.BodyHandle needs { http.Client } fails { core.Failed } {
+    let tried = false
+    loop {
+        let req = http.ClientRequest.get("${r.endpoint}/v2/${r.repo}/$kind/$what").with_max_response_bytes(limit).with_timeout(PATIENCE)
+        if kind == "manifests" { set_header(mut req, "Accept", ACCEPT)? }
+        if r.token != "" { set_header(mut req, "Authorization", r.token)? }
+        let opened = http.Client.open(req) ?? fail core.Failed { why: "cannot reach ${r.endpoint}" }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        if status == 200 { return body }
+        http.Client.close_body_quiet(move body)
+        if status != 401 || tried { fail core.Failed { why: "${r.endpoint} answered $status" } }
+        r.token = r.log_in(headers.get("www-authenticate") ?? "")?
+        tried = true
+    }
+}
+
+fn Registry.read(mut r: Registry, kind: str, what: str) -> str needs { http.Client } fails { core.Failed } {
+    let body = r.open(kind, what, 8388608)?
+    defer http.Client.close_body_quiet(move body)
+    let out = std.bytes.Bytes.new()
+    while true {
+        let chunk = http.Client.read_body(mut body, 262144) ?? fail core.Failed { why: "the connection to ${r.endpoint} broke off" }
+        out.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    std.text.from_utf8_slice(out) ?? fail core.Failed { why: "${r.endpoint} sent bad text" }
+}
+
+priv fn set_header(mut req: http.ClientRequest, name: str, value: str) fails { core.Failed } {
+    req.headers.set(name, value) ?? fail core.Failed { why: "bad $name header" }
+}
+
+@derive(std.Json) priv struct Token { token: Option<str> = .None, access_token: Option<str> = .None }
+
+/// Follows the registry's challenge: a password for itself, or a token from the server it names.
+priv fn Registry.log_in(r: Registry, challenge: str) -> str needs { http.Client } fails { core.Failed } {
+    let kind = std.text.ascii_lower_str(challenge)
+    if kind.starts_with("basic ") && r.basic != "" { return r.basic.clone() }
+    if !kind.starts_with("bearer ") { fail core.Failed { why: "${r.endpoint} answered 401" } }
+    let realm = field(challenge, "realm")
+    // The Hub's tokens come from another host of its own. Any other host gets the password only if it is the registry itself.
+    let trusted = realm.starts_with("${r.endpoint}/") || (r.endpoint == "https://registry-1.docker.io" && realm.starts_with("https://auth.docker.io/"))
+    if !realm.starts_with("https://") && !realm.starts_with("${r.endpoint}/") { fail core.Failed { why: "${r.endpoint} names an unsafe login server: $realm" } }
+    let url = "$realm${if realm.contains("?") { "&" } else { "?" }}service="
+    std.url.encode_component(mut url, field(challenge, "service"))
+    url.push("&scope=")
+    std.url.encode_component(mut url, "repository:${r.repo}:pull")
+    let req = http.ClientRequest.get(url).with_max_response_bytes(1048576)
+    if r.basic != "" && trusted { set_header(mut req, "Authorization", r.basic)? }
+    let answer = http.Client.execute(req) ?? fail core.Failed { why: "cannot reach $realm" }
+    if answer.status != 200 { fail core.Failed { why: "$realm answered ${answer.status}" } }
+    let t = std.json.decode_bytes<Token>(answer.body) ?? fail core.Failed { why: "$realm sent a bad token" }
+    "Bearer ${t.token ?? t.access_token ?? ""}"
+}
+
+priv fn field(challenge: str, key: str) -> str {
+    let after = challenge.split_once("$key=\"") ?? return ""
+    let value = after.after.split_once("\"") ?? return ""
+    value.before.clone()
+}

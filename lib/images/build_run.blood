@@ -1,0 +1,225 @@
+/// `RUN`.
+namespace images
+
+/// What `--mount` flags ask for, beside the mounts themselves.
+priv struct Extras { mounts: Vec<core.Mount> = [], env: Vec<str> = [], locks: Vec<str> = [], files: str = "" }
+
+fn Builder.run_step(b: Builder, mut s: Stage, step: bpack.Step, label: str) needs { Host } fails { core.Failed } {
+    let f = read_step_flags(step.body)
+    let extras = Extras {}
+    for (name, value) in f.flags {
+        match name {
+            "mount" => b.add_mount(mut extras, s, value)?,
+            // Steps have the host's network anyway.
+            "network" => if value == "none" { fail core.Failed { why: "RUN --network=none isn't supported by clot" } },
+            _ => fail core.Failed { why: "RUN --$name isn't supported by clot" },
+        }
+    }
+    let env = s.image.env.clone()
+    let names: Vec<str> = [e.split("=")[0].clone() for e in env]
+    for (name, value) in s.args.entries() { if !names.contains(name) { env.push("$name=$value") } }
+    env.sort()
+    let command = s.run_command(f.rest, step)?
+    let l = b.look(Seen {
+        op: "run", text: "${std.json.encode(command)} ${std.json.encode(["$name=$value" for (name, value) in f.flags])}", docs: [d.data.clone() for d in step.docs], layers: s.image.layers.clone(), env: env.clone(),
+        user: s.image.user.clone(), cwd: s.image.cwd.clone(), files: extras.files.clone(),
+    })?
+    defer core.close(l.lock)
+    if l.made is .Some(m) { b.tell("$label CACHED"); return s.add_layer(m) }
+
+    let d = Desk.new(b.p, s.image.root)?
+    defer d.clear(b.p)
+    d.c.entrypoint = command
+    d.c.env = env
+    d.c.env.append_move(extras.env.clone())
+    d.c.cwd = s.image.cwd.clone()
+    d.c.user = s.image.user.clone()
+    d.c.mounts = extras.mounts.clone()
+    net.write_files(b.p, d.c)?
+    let held: Vec<i32> = []
+    // Always in the same order, and each once, or two steps could wait for each other, or one for itself.
+    extras.locks.sort()
+    extras.locks.dedup()
+    for path in extras.locks { held.push(core.lock(path)?) }
+    let started = std.sys.Clock.wall().ns
+    let code = try b.play(d.c, label)
+    for fd in held { core.close(fd) }
+    let code = code?
+    if code != 0 {
+        fail core.Failed { why: "process \"${std.text.join(d.c.entrypoint, " ")}\" did not complete successfully: exit code: $code" }
+    }
+    let places: Vec<str> = ["/etc/resolv.conf", "/etc/hostname", "/etc/hosts", "/proc", "/sys", "/dev"]
+    for m in extras.mounts { places.push(std.path.normalize(m.target)) }
+    for path in places { b.take_away(d.c.id, s.image.layers, path) }
+    s.add_layer(b.keep_layer(d, l.key)?)
+    b.tell("$label DONE ${(std.sys.Clock.wall().ns - started) / 1000000} ms")
+}
+
+/// A lone `<<EOF` is the script itself; any other heredoc is for the shell to read.
+priv fn Stage.run_command(s: Stage, text: str, step: bpack.Step) -> Vec<str> fails { core.Failed } {
+    if step.docs.len() == 0 { return s.command(text) }
+    let first = step.docs[0]
+    let alone = step.docs.len() == 1 && text.starts_with("<<") && step.body[first.start..first.end] == text
+    if alone && !first.data.starts_with("#!") { let out = s.shell.clone(); out.push(first.data.clone()); return out }
+    if alone {
+        let end = first.data.find("\n") ?? first.data.len()
+        let program = first.data[2..end].trim().clone()
+        return ["/bin/sh", "-c", "$program <<'CLOT_SCRIPT'\n${first.data}CLOT_SCRIPT\n"]
+    }
+    let script = "$text\n"
+    for d in step.docs { script.push("${d.data}${d.name}\n") }
+    let out = s.shell.clone()
+    out.push(script)
+    out
+}
+
+priv fn Builder.add_mount(b: Builder, mut x: Extras, s: Stage, spec: str) needs { Host } fails { core.Failed } {
+    let given: Map<str, str> = Map.new()
+    for item in std.text.join(read_words(spec, s.vars())?, " ").split(",") {
+        let equals = item.find("=") ?? item.len()
+        given.insert(item[0..equals].clone(), if equals < item.len() { item[equals + 1..item.len()].clone() } else { "true" })
+    }
+    let kind = given.get("type") ?? "bind"
+    let target = given.get("target") ?? given.get("dst") ?? given.get("destination") ?? ""
+    if target != "" && !target.starts_with("/") { target = std.path.normalize("${s.cwd()}/$target") }
+    let known = match kind {
+        "secret" => "type id target dst destination required mode uid gid env",
+        "cache" => "type id target dst destination sharing mode uid gid ro readonly",
+        "tmpfs" => "type target dst destination size",
+        "bind" => "type target dst destination source src ro readonly",
+        _ => fail core.Failed { why: "RUN --mount=type=$kind isn't supported by clot" },
+    }
+    for name in given.keys() { if !known.split(" ").contains(name) { fail core.Failed { why: "RUN --mount=type=$kind,$name isn't supported by clot" } } }
+    if kind != "secret" && target == "" { fail core.Failed { why: "RUN --mount=type=$kind needs a target" } }
+    match kind {
+        "secret" => b.add_secret(mut x, given, target)?,
+        "tmpfs" => x.mounts.push(core.Mount { kind: .Tmpfs, target, options: if given.lookup("size") is .Some(n) { "size=$n" } else { "" } }),
+        "cache" => {
+            let id = given.get("id") ?? target.clone()
+            let dir = "${b.p.images()}/caches/${oci.digest(id)}"
+            if !(std.sys.Fs.exists("$dir/data") ?? false) { make_cache(dir, given)? }
+            if (given.get("sharing") ?? "shared") != "shared" { x.locks.push("$dir/lock") }
+            x.mounts.push(core.Mount { kind: .Bind, source: "$dir/data", target, read_only: given.contains("ro") || given.contains("readonly") })
+        },
+        _ => {
+            let (path, sum) = b.snapshot(given.get("source") ?? given.get("src") ?? ".")?
+            x.mounts.push(core.Mount { kind: .Bind, source: path, target, read_only: true })
+            x.files.push(sum)
+        },
+    }
+}
+
+/// A copy of a part of the context, without what .dockerignore leaves out, and its sum. The step sees this copy, so that it
+/// sees what the sum is of, also when someone edits the files meanwhile.
+priv fn Builder.snapshot(b: Builder, source: str) -> (str, str) needs { Host } fails { core.Failed } {
+    let context = core.open_path(b.context, core.O_PATH | core.O_DIRECTORY)?
+    defer core.close(context)
+    let real = real_name(context, std.path.normalize("/$source"))?
+    let w = Walk.new(b.rules, false)
+    if !w.visit(context, real, real)? { fail core.Failed { why: "failed to calculate checksum: \"/$source\": not found" } }
+    let dir = "${b.dir}/mount-${core.new_id()?}"
+    core.make_dir(dir)?
+    let to = core.open_path(dir, core.O_DIRECTORY)?
+    defer core.close(to)
+    core.copy_tree(context, real, to, "it", core.CopyRules {}, w.skip, if real == "." { "" } else { real })?
+    let copy = Walk.new(b.rules)
+    let _ = copy.visit(to, "it", real)?
+    ("$dir/it", copy.answer())
+}
+
+/// Its value isn't part of the cache key, as in Docker: only which secret the step gets.
+priv fn Builder.add_secret(b: Builder, mut x: Extras, given: Map<str, str>, wanted: str) needs { Host } fails { core.Failed } {
+    let id = given.get("id") ?? (wanted.split("/")[wanted.split("/").len() - 1]).clone()
+    let value = b.o.secrets.get(id) ?? {
+        let required = given.get("required") ?? "false"
+        if required == "true" || required == "1" { fail core.Failed { why: "secret $id: not found" } }
+        return
+    }
+    if given.lookup("env") is .Some(name) { x.env.push("$name=$value") }
+    if given.contains("env") && wanted == "" { return }
+    x.mounts.push(core.Mount { kind: .Bind, source: "${b.private}/${oci.digest(id)}", target: if wanted == "" { "/run/secrets/$id" } else { wanted.clone() }, read_only: true })
+}
+
+priv fn make_cache(dir: str, given: Map<str, str>) needs { core.Host } fails { core.Failed } {
+    core.make_dir("$dir/data")?
+    let mode = std.num.parse_u64_radix(given.get("mode") ?? "0755", 8) ?? 0o755
+    let uid = std.text.parse_u64(given.get("uid") ?? "0") ?? 0
+    let gid = std.text.parse_u64(given.get("gid") ?? "0") ?? 0
+    provide { std.mem.Arena } {
+        let at = core.cstr("$dir/data")?
+        let _ = core.ok(try core.Sys.chmod(at, mode.to_u32()), "chmod")?
+        let _ = core.ok(try core.Sys.lchown(at, uid.to_u32(), gid.to_u32()), "chown")?
+    }
+}
+
+/// Runs the step's command to its end and shows what it says. Its output goes through a pipe: a step never gets the user's terminal.
+priv fn Builder.play(b: Builder, c: core.Container, label: str) -> i32 needs { core.Host } fails { core.Failed } {
+    let output = core.pipe()?
+    let answer = core.pipe()?
+    let pid = sandbox.fork(b.p)?
+    if pid == 0 {
+        let _ = try core.Sys.prctl(1, 9, 0, 0, 0)
+        core.close(output.a)
+        core.close(answer.a)
+        let word = try { "+${b.watch_over(c, output.b)?}" } catch { e => "-${e.why}" }
+        let _ = try core.write_all(answer.b, std.bytes.of_str(word))
+        core.Sys.exit_now(0)
+    }
+    core.close(output.b)
+    core.close(answer.b)
+    let data = std.bytes.Bytes.new()
+    // What a quiet build says only if it fails.
+    let held = std.bytes.Bytes.new()
+    while core.take(output.a, mut data) is .Some(_) { show(mut data, label, b.o.quiet, mut held) }
+    data.push_byte('\n')
+    if data.len() > 1 { show(mut data, label, b.o.quiet, mut held) }
+    core.close(output.a)
+    let word = core.read_up_to(answer.a, 65536)?
+    core.close(answer.a)
+    let _ = core.wait_for(pid)?
+    if word != "+0" && b.o.quiet { let _ = try core.write_all(2, held) }
+    if word.starts_with("+") { return (std.text.parse_i64(word[1..word.len()]) ?? 1).to_i32() }
+    fail core.Failed { why: if word == "" { "the step's process died" } else { word[1..word.len()].clone() } }
+}
+
+priv fn Builder.watch_over(b: Builder, c: core.Container, out: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    let nothing = core.open_path("/dev/null", 0)?
+    let started = sandbox.start(b.p, c, sandbox.Io { stdin: nothing, stdout: out, stderr: out })?
+    core.close(out)
+    let pid = started.pid
+    // A canceled build kills this process, and the step has to end with it.
+    let keeper = sandbox.guard(pid)?
+    defer core.close(keeper)
+    sandbox.release(move started)?
+    let code = core.wait_for(pid)?
+    let _ = sandbox.finish(b.p, c)?
+    code
+}
+
+/// Writes the whole lines, each after the step's label.
+priv fn show(mut data: std.bytes.Bytes, label: str, quiet: bool, mut held: std.bytes.Bytes) needs { core.Sys } {
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..data.len() {
+        if data.byte(i) != '\n' { continue }
+        out.push_str("$label ")
+        out.push_bytes(data.view_of()[from..i + 1])
+        from = i + 1
+    }
+    data.consume(from)
+    if !quiet { let _ = try core.write_all(2, out); return }
+    held.push_bytes(out.view_of())
+    if held.len() > 131072 { held.consume(held.len() - 65536) }
+}
+
+/// Removes the empty file or folder that was only there to mount something on, and the folders made for it.
+priv fn Builder.take_away(b: Builder, id: str, layers: Vec<str>, path: str) needs { core.Host } {
+    let at = path.clone()
+    while at != "/" && at != "" {
+        for l in layers { if std.sys.Fs.exists("${layer_dir(b.p, l)}/fs$at") ?? true { return } }
+        let there = "${b.p.container(id)}/upper$at"
+        let i = std.sys.Fs.stat(there) ?? return
+        if i.kind is .Dir { if !core.remove_dir(there) { return } } else if i.kind is .File && i.len == 0 { let _ = try std.sys.Fs.remove(there) } else { return }
+        at = std.path.parent(at) ?? "/"
+    }
+}

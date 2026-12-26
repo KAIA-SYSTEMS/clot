@@ -1,0 +1,48 @@
+namespace clot
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.os.Libc, std.sys.ProcSys, core.Sys,
+        bpack.LinuxAttrs, bpack.LinuxBuild, bpack.DNS, bpack.RegistryDNS,
+        std.tasks.Tasks.Deterministic } {
+        std.sys.Process.ignore_sigpipe()
+        // As Docker's daemon has it: who runs in a container has to read the files that clot makes for it.
+        core.Sys.umask(0o022)
+        // Blood's are views of the command line, which `core.be_called` writes over.
+        let args = [copy_of(a) for a in std.os.args()]
+        try { run(args)? } catch {
+            Usage { why, code } => { std.sys.Stdio.eprintln(why); code },
+            core.Failed { why, code } => {
+                std.sys.Stdio.eprintln(complaint(args, why))
+                // `run` keeps 1 for the container's own exit codes.
+                if code == 1 && args[0] == "run" { 125 } else { code }
+            },
+        }
+    }
+}
+
+priv fn copy_of(text: str) -> str {
+    let own = ""
+    own.push(text)
+    own
+}
+
+priv fn complaint(args: Vec<str>, why: str) -> str {
+    let first = args.get(0) ?? ""
+    if first == "compose" { return why.clone() }
+    let verb = if first == "container" { args.get(1) ?? "" } else { first }
+    if verb != "run" && verb != "create" { return "Error response from daemon: $why" }
+    "docker: Error response from daemon: $why\n\nRun 'docker $verb --help' for more information"
+}
+
+/// `docker container stop` and `docker stop` are one command: the group's name is dropped where Docker has both.
+priv fn run(args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let p = core.Paths.from_env()?
+    let words = if args.len() > 1 && args[0] == "container" { args.slice(1, args.len()) } else { args.clone() }
+    if words.len() == 0 || words[0] == "help" || words[0] == "--help" { return help() }
+    if words[0] == "compose" { return compose_main(p, words.slice(1, words.len()))? }
+    if verbs(p, words)? is .Some(code) { return code }
+    if views(p, words)? is .Some(code) { return code }
+    if groups(p, words)? is .Some(code) { return code }
+    fail Usage { why: "docker: unknown command: docker ${words[0]}\n\nRun 'docker --help' for more information" }
+}

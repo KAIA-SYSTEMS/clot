@@ -1,0 +1,16 @@
+namespace engine
+
+priv const MOODS: str = "brave calm clever cool eager epic fair fancy focused gentle gifted happy hardy hopeful jolly keen kind lively loving lucid merry modest nimble noble peaceful polite proud quick quiet serene sharp silly sleepy stoic sweet tender vibrant vigilant warm wise wonderful zen"
+priv const PEOPLE: str = "archimedes babbage bohr cerf chandrasekhar curie darwin dijkstra easley einstein euclid euler fermat feynman franklin galileo gauss goodall hamilton hawking hopper hypatia johnson kepler knuth lamarr landau liskov lovelace mccarthy meitner mendel newton noether pasteur perlman planck ptolemy ramanujan ride ritchie rubin shannon tesla thompson torvalds turing wing wright yalow"
+
+/// Like Docker's: a mood and a scientist, and after a clash a number too.
+priv fn random_name(clash: bool = false) -> str needs { std.sys.Random } fails { core.Failed } {
+    let r = std.sys.Random.bytes(6) ?? fail core.Failed { why: "no random numbers", code: 125 }
+    let name = "${pick(MOODS, r[0], r[1])}_${pick(PEOPLE, r[2], r[3])}"
+    if clash { "$name${(r[4].to_u64() * 256 + r[5].to_u64()) % 10000}" } else { name }
+}
+
+priv fn pick(words: str, a: u8, b: u8) -> str {
+    let list = words.split(" ")
+    list[(a.to_u64() * 256 + b.to_u64()) % list.len()].clone()
+}

@@ -1,0 +1,157 @@
+/// Small wrappers over Sys that turn errno into a message a person can use. Descriptors are raw numbers here.
+namespace core
+
+pub const O_PATH: u64 = 0x200000
+pub const O_DIRECTORY: u64 = 0x10000
+pub const O_CLOEXEC: u64 = 0x80000
+
+pub fn ok<T>(move r: Result<T, std.os.Errno>, what: str) -> T fails { Failed } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail Failed { why: "$what: ${e.message()}", code: 125 },
+    }
+}
+
+pub fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Failed } {
+    std.ffi.CStr.from_str(s) ?? fail Failed { why: "a path or name contains a NUL byte", code: 125 }
+}
+
+/// Both ends sit above 9, clear of the 0, 1 and 2 a child is about to replace, and close on exec.
+pub fn pipe() -> Pair needs { Sys } fails { Failed } {
+    let low = Pair { a: -1, b: -1 }
+    let _ = ok(try Sys.pipe2(mut low, 0x80000), "pipe")?
+    let high = Pair { a: raise(low.a)?, b: raise(low.b)? }
+    close(low.a)
+    close(low.b)
+    high
+}
+
+pub fn close(fd: i32) needs { Sys } { let _ = Sys.close(fd) }
+
+/// Moves a fresh descriptor to 10 or above, out of the way of a container's standard streams. `fd` itself is closed.
+pub fn raise(fd: i32) -> i32 needs { Sys } fails { Failed } {
+    defer close(fd)
+    duplicate(fd)?
+}
+
+/// A second descriptor for the same thing, at 10 or above and closed on exec.
+pub fn duplicate(fd: i32) -> i32 needs { Sys } fails { Failed } {
+    ok(try Sys.fcntl(fd, 1030, 10), "copy a descriptor")?
+}
+
+pub fn write_all(fd: i32, data: [u8]) needs { Sys } fails { std.os.Errno } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = try { Sys.write(fd, data[done..data.len()])? } catch {
+            e => if e.code == std.os.EINTR { continue } else { fail e }
+        }
+        done += n.to_u64()
+    }
+}
+
+/// Reads until `limit` bytes or the end.
+pub fn read_up_to(fd: i32, limit: u64) -> str needs { Sys } fails { Failed } {
+    let out: Vec<u8> = []
+    let part: [u8; 512] = [0; 512]
+    while out.len() < limit {
+        let want = std.num.min(limit - out.len(), 512)
+        let n = try { Sys.read(fd, mut part[0..want])? } catch {
+            e => if e.code == std.os.EINTR { continue } else { fail Failed { why: "read: ${e.message()}", code: 125 } }
+        }
+        if n == 0 { break }
+        for i in 0..n.to_u64() { out.push(part[i]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Writes `text` in one call, as the files in /proc and cgroups need.
+pub fn put(path: str, text: str) needs { Sys } fails { Failed } {
+    provide { std.mem.Arena } {
+        // O_WRONLY | O_CLOEXEC
+        let fd = ok(try Sys.open(cstr(path)?, 0x80001, 0), path)?
+        defer close(fd)
+        let _ = ok(try Sys.write(fd, std.bytes.of_str(text)), "write $path")?
+    }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail Failed { why: "cannot create $path", code: 125 } }
+}
+
+pub fn open_path(path: str, flags: u64) -> i32 needs { Sys } fails { Failed } {
+    provide { std.mem.Arena } { ok(try Sys.open(cstr(path)?, (flags | O_CLOEXEC).to_i32(), 0), path)? }
+}
+
+pub fn is_dir(path: str) -> bool needs { Sys } {
+    let fd = open_path(path, O_PATH | O_DIRECTORY) ?? return false
+    close(fd)
+    true
+}
+
+/// When the process started, in clock ticks since boot. With the pid it names one process for good.
+pub fn start_time(pid: i32) -> str needs { std.sys.Fs } { stat_field("$pid", 22) }
+
+/// One field of /proc/<pid>/stat, counted from 1 as proc(5) does, or "".
+priv fn stat_field(pid: str, number: u64) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") ?? return ""
+    // The command name, in parentheses, may hold spaces; the fields after it can't.
+    let end = text.rfind(")") ?? return ""
+    let rest = text[end..text.len()].clone()
+    let i: u64 = 2
+    for field in rest.split(" ") {
+        if i == number { return field.clone() }
+        i += 1
+    }
+    ""
+}
+
+/// Gives a process that stays a name and a command line of its own. It has those of the command that started it: a
+/// `pkill -f` meant for that one would end it too, and everybody could read the passwords in there for as long as it runs.
+pub fn be_called(name: str) needs { Host } fails { Failed } {
+    put("/proc/self/comm", name)?
+    let start = std.text.parse_i64(stat_field("self", 48)) ?? return
+    let end = std.text.parse_i64(stat_field("self", 49)) ?? return
+    let line = std.bytes.Bytes.new()
+    line.push_str(name)
+    let room = (end - start).to_u64()
+    if room == 0 { return }
+    line.truncate(std.num.min(line.len(), room - 1))
+    while line.len() < room { line.push_byte(0) }
+    let memory = open_path("/proc/self/mem", 1)?
+    defer close(memory)
+    let _ = ok(try Sys.pwrite(memory, line.view_of(), start), "write the command line")?
+}
+
+/// Waits for a child and returns its exit code, 128 + the signal if one killed it.
+pub fn wait_for(pid: i32) -> i32 needs { Sys } fails { Failed } {
+    let status = CInt { value: 0 }
+    while true {
+        let got = try { Sys.waitpid(pid, mut status, 0)? } catch {
+            e => if e.code == std.os.EINTR { continue } else { fail Failed { why: "wait: ${e.message()}", code: 125 } }
+        }
+        if got == pid { break }
+    }
+    exit_code(status.value)
+}
+
+pub fn exit_code(status: i32) -> i32 {
+    let signal = status & 127
+    if signal != 0 { 128 + signal } else { (status >> 8) & 255 }
+}
+
+pub fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// True once the empty folder is gone.
+pub fn remove_dir(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        let at = cstr(path) ?? return false
+        (try Sys.rmdir(at)) is .Ok(_) || !is_dir(path)
+    }
+}
+
+/// Lets every signal through again. A child inherits what its parent blocked, and most programs don't expect that.
+pub fn unblock_signals() needs { Sys } {
+    let none = SigSet { bits: [0; 16] }
+    let old = none
+    let _ = try Sys.sigprocmask(2, none, mut old)
+}

@@ -1,0 +1,73 @@
+--- save
+. directory 755 0:0
+./cap regular file 755 0:0
+./hard regular file 4750 0:0
+./old directory 755 7:8
+./old/new regular file 4750 0:0
+./pipe fifo 644 0:0
+./soft symbolic link 777 0:0
+2
+old/new
+new
+['N-i:latest'] 3 layers
+ w 5 0o755 0 0 0 []
+ w/c 0 0o644 0 0 2 []
+ w/gone 5 0o755 0 0 0 []
+ w/gone/b 0 0o644 0 0 2 []
+ w/old 5 0o755 0 0 0 []
+ w/old/a 0 0o644 0 0 2 []
+ w 5 0o755 0 0 0 []
+ w/.wh.c 0 0o644 0 0 0 []
+ w/cap 0 0o755 0 0 808712 ['SCHILY.xattr.security.capability']
+ w/.wh.gone 0 0o644 0 0 0 []
+ w/hard 0 0o4750 0 0 4 []
+ w/old 5 0o755 7 8 0 []
+ w/old/.wh..wh..opq 0 0o644 0 0 0 []
+ w/old/new 1 0o4750 0 0 0 w/hard []
+ w/pipe 6 0o644 0 0 0 []
+ w/soft 2 0o777 0 0 0 old/new []
+['alpine:3.22'] 1 layers
+['N-i:latest'] 3 layers
+$ save N-none
+Error response from daemon: No such image: N-none
+code 1
+--- load
+Loaded image: N-i:latest
+Loaded image: alpine:3.22
+same files
+runs
+the same archive
+Loaded image: N-i:latest
+Loaded image: N-i:latest
+Loaded image: alpine:3.22
+Untagged: localhost/N-x:latest
+alpine:3.22
+<none>:<none>
+N-i:latest
+Loaded image ID: sha256:ID64
+--- ADD
+[stage-0 2/2] . directory 755 5:6
+[stage-0 2/2] ./.wh.x regular file 644 5:6
+[stage-0 2/2] ./dir directory 755 5:6
+[stage-0 2/2] ./dir/f regular file 644 5:6
+[stage-0 2/2] ./dir/l symbolic link 777 5:6
+[stage-0 2/2] ./etc directory 755 5:6
+[stage-0 2/2] . directory 755 0:0
+[stage-0 2/2] ./deep directory 755 0:0
+[stage-0 2/2] ./deep/dir directory 755 9:9
+[stage-0 2/2] ./deep/dir/f regular file 644 9:9
+[stage-0 2/2] ./deep/dir/l symbolic link 777 9:9
+[stage-0 2/2] . directory 755 0:0
+[stage-0 2/2] ./.wh.x regular file 644 1000:1000
+[stage-0 2/2] ./check.gz regular file 644 0:0
+[stage-0 2/2] ./dir directory 755 5:6
+[stage-0 2/2] ./dir/f regular file 644 5:6
+[stage-0 2/2] ./dir/l symbolic link 777 5:6
+[stage-0 2/2] . directory 755 0:0
+[stage-0 2/2] ./a.tar.gz regular file 644 0:0
+--- stderr
+Error response from daemon: broken layer: it ends in the middle of
+Error response from daemon: the archive has no manifest.json that lists its images, as `docker save` and `podman save` write it
+Error response from daemon: broken layer: it ends in the middle of ID64.tar
+ERROR: failed to build: failed to solve: ADD can't unpack a.tar.xz in clot, only gzip and zstd: use COPY and RUN tar
+--- exit 0

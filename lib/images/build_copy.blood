@@ -1,0 +1,330 @@
+/// `COPY` and `ADD`. The files are copied into the mounted image, so links and folders that are already there count,
+/// and what the mount writes down is the layer.
+namespace images
+
+/// `from` is the layers to copy from, or "" for the context.
+priv struct CopyJob { sources: Vec<str>, dest: str, from: str, owner: str, mode: Option<u32>, skip: Set<str>, unpack: bool = false }
+
+fn Builder.copy_step(b: Builder, mut s: Stage, step: bpack.Step, label: str, n: u64) needs { Host } fails { core.Failed } {
+    let f = read_step_flags(step.body)
+    let vars = s.vars()
+    let job = CopyJob { sources: [], dest: "", from: "", owner: "", mode: .None, skip: Set.new() }
+    let layers: Vec<str> = []
+    for (name, raw) in f.flags {
+        // As in Docker, `--from` takes no variables.
+        let value = if name == "from" { raw.clone() } else { std.text.join(read_words(raw, vars)?, " ") }
+        match name {
+            "from" => {
+                let source = b.source_of(value, n)?
+                job.from = source.root.clone()
+                layers = source.layers.clone()
+            },
+            "chown" => job.owner = value,
+            "chmod" => job.mode = .Some((std.num.parse_u64_radix(value, 8) ?? fail core.Failed { why: "--chmod=$value isn't supported by clot: give it as a number" }).to_u32()),
+            // Whether a layer can be moved onto another base; it changes nothing in the image.
+            "link" => (),
+            _ => fail core.Failed { why: "${step.op.upper()} --$name isn't supported by clot" },
+        }
+    }
+    let root = b.context.clone()
+    if step.docs.len() > 0 { root = b.write_docs(step, f.rest, vars, mut job)? } else { job.read_paths(step, f.rest, vars)? }
+    if step.op == "add" {
+        for s in job.sources { if s.contains("://") || s.starts_with("git@") { fail core.Failed { why: "ADD can't download $s in clot yet: use RUN with wget or curl" } } }
+        job.unpack = step.docs.len() == 0
+    }
+    if !job.dest.starts_with("/") { job.dest = "${s.cwd()}/${job.dest}" }
+    for _ in 0..5 { if b.copy_once(mut s, step, label, job.clone(), root, layers)? { return } }
+    fail core.Failed { why: "the files for ${step.op.upper()} keep changing: ${step.body}" }
+}
+
+/// False if someone changed the files while they were copied. The sum is then of other files than the copy.
+priv fn Builder.copy_once(b: Builder, mut s: Stage, step: bpack.Step, label: str, move given: CopyJob, root: str, layers: Vec<str>) -> bool needs { Host } fails { core.Failed } {
+    let job = given
+    let rules: Vec<bpack.Rule> = if step.docs.len() > 0 { [] } else { b.rules.clone() }
+    let dir = core.open_path(root, core.O_PATH | core.O_DIRECTORY)?
+    defer core.close(dir)
+    let w = Walk.new(rules)
+    let files = ""
+    if job.from == "" {
+        let found: Vec<str> = []
+        for source in job.sources { for path in find_sources(dir, source)? { if w.visit_source(dir, path)? { found.push(path.clone()) } } }
+        if found.len() == 0 { fail core.Failed { why: "failed to calculate checksum: \"/${job.sources[0]}\": not found" } }
+        // Several names in the Dockerfile, or several files behind one: either way the destination is a folder.
+        if job.sources.len() > 1 || found.len() > 1 { job.dest = "${job.dest}/" }
+        job.sources = found
+        job.skip = w.skip.clone()
+        files = w.answer()
+    }
+    let l = b.look(Seen {
+        op: step.op.clone(), text: "${std.json.encode(job.sources)} ${job.dest} ${job.owner} ${job.mode ?? 0xFFFFFFFF}", layers: s.image.layers.clone(),
+        files: if files == "" { std.json.encode(layers) } else { files },
+    })?
+    defer core.close(l.lock)
+    if l.made is .Some(m) { b.tell("$label CACHED"); s.add_layer(m); return true }
+
+    let d = Desk.new(b.p, s.image.root)?
+    defer d.clear(b.p)
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try b.copy_in(d, root, job)) }
+    let copied = try side.result()
+    if job.from == "" {
+        let again = Walk.new(rules, false)
+        let same = (try { for path in job.sources { let _ = again.visit_source(dir, path)? } }) is .Ok(_) && again.stamp() == w.stamp()
+        if !same { return false }
+    }
+    copied?
+    s.add_layer(b.keep_layer(d, l.key)?)
+    true
+}
+
+/// `WORKDIR` makes its folder right away, for whoever copies from the stage or looks into the image.
+fn Builder.make_workdir(b: Builder, mut s: Stage) needs { Host } fails { core.Failed } {
+    for l in s.image.layers { if core.is_dir("${layer_dir(b.p, l)}/fs${s.cwd()}") { return } }
+    let l = b.look(Seen { op: "workdir", text: s.cwd(), layers: s.image.layers.clone() })?
+    defer core.close(l.lock)
+    if l.made is .Some(m) { return s.add_layer(m) }
+    let d = Desk.new(b.p, s.image.root)?
+    defer d.clear(b.p)
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try { core.close(make_folder(sandbox.open_root(b.p, d.c, false)?, s.cwd(), .Some(core.Owner { uid: 0, gid: 0 }))?) }) }
+    side.result()?
+    s.add_layer(b.keep_layer(d, l.key)?)
+}
+
+/// A stage of this build, or an image.
+priv fn Builder.source_of(b: Builder, name: str, n: u64) -> Image needs { Host } fails { core.Failed } {
+    if b.index(name, n) is .Some(i) { return b.result(i)?.image.clone() }
+    get(b.p, name, .Missing, true)?
+}
+
+priv fn CopyJob.read_paths(mut j: CopyJob, step: bpack.Step, text: str, vars: Map<str, str>) fails { core.Failed } {
+    let words: Vec<str> = []
+    if json_words(text) is .Some(list) { for w in list { words.push(fill_in(w, vars)?) } } else { words = read_words(text, vars)? }
+    if words.len() < 2 { fail core.Failed { why: "dockerfile parse error on line ${step.line}: ${step.op.upper()} requires at least two arguments" } }
+    j.dest = words[words.len() - 1].clone()
+    j.sources = words.slice(0, words.len() - 1)
+}
+
+/// `COPY <<name dest`: the text becomes a file in a folder of its own, which is returned.
+priv fn Builder.write_docs(b: Builder, step: bpack.Step, text: str, vars: Map<str, str>, mut j: CopyJob) -> str needs { core.Host } fails { core.Failed } {
+    let dir = "${b.dir}/docs-${core.new_id()?}"
+    core.make_dir(dir)?
+    for d in step.docs {
+        if d.name.contains("/") { fail core.Failed { why: "a heredoc's name can't have a slash here: ${d.name}" } }
+        let data = if d.expand { fill_in(d.data, vars)? } else { d.data.clone() }
+        if (try std.sys.Fs.write_atomic("$dir/${d.name}", std.bytes.of_str(data))) is .Err(_) { fail core.Failed { why: "cannot write in $dir" } }
+        j.sources.push(d.name.clone())
+    }
+    let last = step.docs[step.docs.len() - 1]
+    let words = read_words(step.body[last.end..step.body.len()], vars)?
+    if words.len() != 1 { fail core.Failed { why: "dockerfile parse error on line ${step.line}: a heredoc needs one destination: $text" } }
+    j.dest = words[0].clone()
+    if j.mode is .None { j.mode = .Some(0o644) }
+    dir
+}
+
+/// Runs in a process of its own, whose view of the files changes for good.
+priv fn Builder.copy_in(b: Builder, d: Desk, context: str, j: CopyJob) needs { Host } fails { core.Failed } {
+    core.Sys.umask(0)
+    let from = -1
+    let sources: Vec<str> = []
+    if j.from == "" {
+        from = core.open_path(context, core.O_PATH | core.O_DIRECTORY)?
+        sources = j.sources.clone()
+    } else {
+        let other = Desk.new(b.p, j.from)?
+        defer other.clear(b.p)
+        from = sandbox.open_root(b.p, other.c, false)?
+        for s in j.sources { sources.append_move(find_sources(from, s)?) }
+    }
+    let root = sandbox.open_root(b.p, d.c, false)?
+    let rules = core.CopyRules { mode: j.mode }
+    // Files of the context belong to root; those of another stage keep their owner.
+    if j.from == "" { rules.owner = .Some(core.Owner { uid: 0, gid: 0 }) }
+    if j.owner != "" { rules.owner = .Some(find_owner(root, j.owner)?) }
+    let into = j.dest.ends_with("/") || j.dest.ends_with("/.") || sources.len() > 1
+    let dest = std.path.normalize(j.dest)
+    for s in sources {
+        if j.unpack && unpack_there(root, from, s, dest, if j.owner == "" { .None } else { rules.owner })? { continue }
+        place_copy(root, from, s, dest, into, rules, j.skip)?
+    }
+}
+
+/// `ADD` with an archive: what is in it goes into the folder `dest`, with the owners it says. False for any other file.
+priv fn unpack_there(root: i32, from: i32, source: str, dest: str, owner: Option<core.Owner>) -> bool needs { core.Host } fails { core.Failed } {
+    // O_NONBLOCK: it may be a pipe.
+    let file = core.ok(try core.open_in(from, source, 0x800), source)?
+    defer core.close(file)
+    let path = "/proc/self/fd/$file"
+    let packing = archive_packing(path, source)? ?? return false
+    let there = make_folder(root, dest, .Some(core.Owner { uid: 0, gid: 0 }))?
+    defer core.close(there)
+    unpack_archive(path, packing, there, owner)?
+    true
+}
+
+/// A folder's contents go into `dest`, which is an ordinary new folder if it wasn't there: the source's own mode and owner
+/// don't count, as in Docker. A file goes there under its own name when `dest` is a folder or `into` says so.
+priv fn place_copy(root: i32, from: i32, source: str, dest: str, into: bool, rules: core.CopyRules, skip: Set<str>) needs { core.Host } fails { core.Failed } {
+    let real = real_name(from, source)?
+    let (above, name) = halves(real)
+    let folder = core.ok(try core.open_in(from, above, core.O_PATH | core.O_DIRECTORY), source)?
+    defer core.close(folder)
+    if core.ok(try core.info(folder, name), source)?.kind is .Folder {
+        let inside = core.ok(try core.open_in(folder, name, core.O_DIRECTORY), source)?
+        defer core.close(inside)
+        let there = make_folder(root, dest, rules.owner)?
+        defer core.close(there)
+        return core.copy_contents(inside, there, rules, skip, if real == "." { "" } else { real })?
+    }
+    let is_folder = (try core.open_in(root, dest, core.O_PATH | core.O_DIRECTORY)) is .Ok(_)
+    let (parent, last) = halves(if is_folder || into { "$dest/${halves(source).1}" } else { dest })
+    let to = make_folder(root, parent, rules.owner)?
+    defer core.close(to)
+    core.copy_tree(folder, name, to, last, rules)?
+}
+
+/// The folder and the name in it. "." for the top.
+priv fn halves(path: str) -> (str, str) {
+    let whole = std.path.normalize("/$path")
+    let clean = whole[1..whole.len()].clone()
+    let slash = clean.rfind("/") ?? return (".", if clean == "" { "." } else { clean })
+    (clean[0..slash].clone(), clean[slash + 1..clean.len()].clone())
+}
+
+/// Opens a folder in the image, making what is missing as Docker does.
+priv fn make_folder(root: i32, path: str, owner: Option<core.Owner>) -> i32 needs { core.Host } fails { core.Failed } {
+    if (try core.open_in(root, path, core.O_DIRECTORY)) is .Ok(fd) { return fd }
+    let (above, name) = halves(path)
+    if name == "." { fail core.Failed { why: "cannot open $path in the image" } }
+    let parent = make_folder(root, above, owner)?
+    defer core.close(parent)
+    provide { std.mem.Arena } {
+        let _ = core.ok(try core.Sys.mkdirat(parent, core.cstr(name)?, 0o755), "create $path in the image")?
+        if owner is .Some(o) { let _ = core.ok(try core.Sys.fchownat(parent, core.cstr(name)?, o.uid, o.gid, 0x100), "own $path")? }
+    }
+    core.ok(try core.open_in(parent, name, core.O_DIRECTORY), "open $path in the image")?
+}
+
+/// "user", "user:group" or numbers, as the image knows them.
+priv fn find_owner(root: i32, spec: str) -> core.Owner needs { core.Host } fails { core.Failed } {
+    let parts = spec.split(":")
+    let user = lookup(root, "passwd", parts[0], 2)
+    let uid = user ?? std.text.parse_u64(parts[0]) ?? fail core.Failed { why: "unable to find user ${parts[0]}: no matching entries in passwd file" }
+    // A user alone brings their own group; a bare number stands for both.
+    if parts.len() == 1 || parts[1] == "" { return core.Owner { uid: uid.to_u32(), gid: (lookup(root, "passwd", parts[0], 3) ?? uid).to_u32() } }
+    let gid = lookup(root, "group", parts[1], 2) ?? std.text.parse_u64(parts[1]) ?? fail core.Failed { why: "unable to find group ${parts[1]}: no matching entries in group file" }
+    core.Owner { uid: uid.to_u32(), gid: gid.to_u32() }
+}
+
+priv fn lookup(root: i32, file: str, name: str, field: u64) -> Option<u64> needs { core.Host } {
+    let fd = core.open_in(root, "/etc/$file", 0) ?? return .None
+    let text = core.read_up_to(fd, 1048576) ?? ""
+    core.close(fd)
+    for line in text.lines() {
+        let row = line.split(":")
+        if row[0] == name && row.len() > field { return (try std.text.parse_u64(row[field])).ok() }
+    }
+    .None
+}
+
+/// Where `path` in the folder `root` really is, with its links followed, from `root`.
+fn real_name(root: i32, path: str) -> str needs { core.Host } fails { core.Failed } {
+    let top = std.sys.Fs.read_link("/proc/self/fd/$root") ?? ""
+    let real = real_path(root, path)?
+    let rest = if top == "/" { real } else { std.text.strip_prefix(real, top) ?? "" }
+    if rest == "" || rest == "/" { "." } else { std.text.strip_prefix(rest, "/") ?? rest }
+}
+
+/// The same as a path of this process.
+fn real_path(root: i32, path: str) -> str needs { core.Host } fails { core.Failed } {
+    let fd = core.open_in(root, path, core.O_PATH) ?? fail core.Failed { why: "failed to calculate checksum: \"/$path\": not found" }
+    defer core.close(fd)
+    std.sys.Fs.read_link("/proc/self/fd/$fd") ?? fail core.Failed { why: "cannot find $path" }
+}
+
+/// The paths that a source with `*`, `?` or `[a-z]` stands for, from the folder `root`. "." is the folder itself.
+fn find_sources(root: i32, pattern: str) -> Vec<str> needs { core.Host } fails { core.Failed } {
+    // `..` can't lead out of it.
+    let clean = std.path.normalize("/$pattern")
+    let found: Vec<str> = [""]
+    for part in clean.split("/") {
+        if part == "" { continue }
+        let next: Vec<str> = []
+        for dir in found {
+            let at = if dir == "" { "" } else { "$dir/" }
+            if !part.contains("*") && !part.contains("?") && !part.contains("[") { next.push("$at$part"); continue }
+            let fd = core.open_in(root, if dir == "" { "." } else { dir }, core.O_DIRECTORY) ?? continue
+            for e in (std.sys.Fs.list("/proc/self/fd/$fd") ?? []) { if bpack.component_match(part, e.name) ?? false { next.push("$at${e.name}") } }
+            core.close(fd)
+        }
+        found = next
+    }
+    if found.len() == 0 { fail core.Failed { why: "failed to calculate checksum: \"$clean\": not found" } }
+    [if f == "" { "." } else { f.clone() } for f in found]
+}
+
+/// Goes over files of the context: finds what .dockerignore leaves out, and makes one sum of all that is left. `stamps` is a
+/// quick one, of when each file last changed, for which nothing has to be read; without `reading` it's the only one.
+struct Walk { rules: Vec<bpack.Rule>, reading: bool, skip: Set<str>, sum: std.hash.Blake3, stamps: std.hash.Blake3, buffer: Vec<u8> }
+
+fn Walk.new(rules: Vec<bpack.Rule>, reading: bool = true) -> Walk {
+    Walk { rules: rules.clone(), reading, skip: Set.new(), sum: std.hash.Blake3.new(), stamps: std.hash.Blake3.new(), buffer: Vec.filled(if reading { 262144 } else { 0 }, 0u8) }
+}
+
+fn Walk.answer(w: Walk) -> str { std.enc.hex_32(w.sum.finish()) }
+fn Walk.stamp(w: Walk) -> str { std.enc.hex_32(w.stamps.finish()) }
+
+/// What a `COPY` names. When that is a link, what it leads to gets copied, so that counts as well.
+priv fn Walk.visit_source(mut w: Walk, dir: i32, path: str) -> bool needs { core.Host } fails { core.Failed } {
+    let real = real_name(dir, path)?
+    if real != path && !w.visit(dir, real, real)? { return false }
+    w.visit(dir, path, path)?
+}
+
+/// `name` in the folder `dir`; `path` is where that is in the context. False when all of it is left out.
+fn Walk.visit(mut w: Walk, dir: i32, name: str, path: str) -> bool needs { core.Host } fails { core.Failed } {
+    let i = core.info(dir, name) ?? fail core.Failed { why: "failed to calculate checksum: \"/$path\": not found" }
+    let out = bpack.excluded(w.rules, path) ?? false
+    if out && !(i.kind is .Folder && w.may_keep_below(path)) { let _ = w.skip.insert(path.clone()); return false }
+    let any = !out
+    if any { w.sum.update(std.bytes.of_str("$path\0${kind_word(i.kind)} ${i.mode}\0")) }
+    // A folder changes whenever something is made in it, which may be left out here; what isn't shows up by itself.
+    if !(i.kind is .Folder) { w.stamps.update(std.bytes.of_str("$path\0${i.inode} ${i.changed} ${i.changed_ns}\0")) }
+    match i.kind {
+        .File => if w.reading { w.add_file(dir, name, path)? },
+        .Link => w.sum.update(std.bytes.of_str("${std.sys.Fs.read_link("/proc/self/fd/$dir/$name") ?? ""}\0")),
+        .Folder => {
+            let inside = core.ok(try core.open_in(dir, name, core.O_DIRECTORY), "open $path")?
+            defer core.close(inside)
+            let entries = std.sys.Fs.list("/proc/self/fd/$inside") ?? fail core.Failed { why: "cannot read $path" }
+            for e in entries {
+                if w.visit(inside, e.name, if path == "." { e.name.clone() } else { "$path/${e.name}" })? { any = true }
+            }
+        },
+        _ => (),
+    }
+    if !any { let _ = w.skip.insert(path.clone()) }
+    any
+}
+
+priv fn kind_word(k: core.Kind) -> str { match k { .File => "file", .Folder => "folder", .Link => "link", _ => "other" } }
+
+/// Whether a `!path` names something below this folder. Docker doesn't look inside for ones that start with `**`.
+priv fn Walk.may_keep_below(w: Walk, path: str) -> bool {
+    for r in w.rules { if r.include && std.text.join(r.parts, "/").starts_with("$path/") { return true } }
+    false
+}
+
+priv fn Walk.add_file(mut w: Walk, dir: i32, name: str, path: str) needs { core.Host } fails { core.Failed } {
+    let fd = core.ok(try core.open_in(dir, name, 0), "open $path")?
+    defer core.close(fd)
+    let size: u64 = 0
+    while true {
+        let n = core.ok(try core.Sys.read(fd, mut w.buffer.slice_mut(0, 262144)), "read $path")?.to_u64()
+        if n == 0 { break }
+        w.sum.update(w.buffer.view_of()[0..n])
+        size += n
+    }
+    w.sum.update(std.bytes.of_str("\0$size\0"))
+}

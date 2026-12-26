@@ -1,0 +1,169 @@
+/// The options of `run` and `create`, turned into a container.
+namespace clot
+
+const RUN_OPTIONS: str = "add-host= annotation= a,attach= cap-add= cap-drop= cgroup-parent= cgroupns= cidfile= c,cpu-shares= cpus= d,detach detach-keys= device= disable-content-trust dns= dns-option= dns-search= entrypoint= e,env= env-file= expose= gpus= health-cmd= health-interval= health-retries= health-start-interval= health-start-period= health-timeout= h,hostname= init i,interactive ip= ipc= l,label= label-file= link= log-driver= log-opt= mac-address= m,memory= memory-reservation= memory-swap= memory-swappiness= mount= name= net= network= net-alias= network-alias= no-healthcheck oom-kill-disable oom-score-adj= pid= pids-limit= platform= privileged p,publish= P,publish-all pull= q,quiet read-only restart= rm runtime= security-opt= shm-size= sig-proxy stop-signal= stop-timeout= sysctl= tmpfs= t,tty ulimit= u,user= userns= uts= v,volume= volumes-from= w,workdir="
+
+/// What would change how a container behaves, and isn't there. Weights, log drivers and the like are taken and do nothing.
+priv const MISSING: str = "gpus ipc link mac-address pid runtime uts"
+
+fn container_from(p: core.Paths, g: Given) -> core.Container needs { core.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    for name in MISSING.split(" ") {
+        // Docker's own defaults may be spelled out.
+        let harmless: Vec<str> = ["private", "", "runc"]
+        if !harmless.contains(g.last(name)) { fail Usage { why: "docker: --$name isn't supported by clot", code: 125 } }
+    }
+    check_platform(g.last("platform"))?
+    let here = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let c = core.Container {
+        id: "", image_id: "", root: "", created: 0, name: g.last("name"), image: g.words[0].clone(), cmd: g.words.slice(1, g.words.len()),
+        entrypoint: if g.has("entrypoint") { [g.last("entrypoint")] } else { [] }, env: environment(g)?, cwd: g.last("workdir"), user: g.last("user"),
+        hostname: g.last("hostname"), labels: labels(g)?, exposed: exposed(g)?, publish_all: g.on("publish-all"), extra_hosts: g.all("add-host"), dns: g.all("dns"),
+        restart: engine.parse_restart(g.last("restart"))?, health: health_of(g)?, stop_signal: g.last("stop-signal"), tty: g.on("tty"), stdin_open: g.on("interactive"),
+        init: g.on("init"), read_only: g.on("read-only"), privileged: g.on("privileged"), auto_remove: g.on("rm"), cap_add: g.all("cap-add"),
+        cap_drop: g.all("cap-drop"), security_opt: g.all("security-opt"), ulimits: g.all("ulimit"), sysctls: pairs(g.all("sysctl")), devices: g.all("device"),
+    }
+    if c.auto_remove && !(c.restart.policy is .No) { fail Usage { why: "docker: conflicting options: cannot specify both --restart and --rm\n\nRun 'docker run --help' for more information", code: 125 } }
+    for text in g.all("publish") { c.ports.append_move(engine.parse_ports(text)?) }
+    for text in g.all("volume") { c.mounts.push(engine.parse_volume(text, here)?) }
+    for text in g.all("mount") { c.mounts.push(engine.parse_mount(text, here)?) }
+    for text in g.all("tmpfs") {
+        let colon = text.find(":") ?? text.len()
+        c.mounts.push(core.Mount { kind: .Tmpfs, target: text[0..colon].clone(), options: if colon < text.len() { text[colon + 1..text.len()].clone() } else { "" } })
+    }
+    for name in g.all("volumes-from") {
+        let other = core.find_container(p, name.split(":")[0])?
+        for m in other.mounts { if !(m.kind is .Tmpfs) { c.mounts.push(core.Mount { anonymous: false, read_only: m.read_only || name.ends_with(":ro"), ..m.clone() }) } }
+    }
+    if g.has("stop-timeout") { c.stop_timeout = number(g, "stop-timeout")? }
+    if g.has("memory") { c.memory = core.parse_bytes(g.last("memory"))? }
+    if g.has("shm-size") { c.shm_size = core.parse_bytes(g.last("shm-size"))? }
+    if g.has("cpus") { c.nano_cpus = engine.parse_cpus(g.last("cpus"))? }
+    if g.has("pids-limit") && !g.last("pids-limit").starts_with("-") { c.pids_limit = number(g, "pids-limit")? }
+    keep_id(g, mut c)?
+    if g.has("cgroup-parent") {
+        c.cgroup_parent = g.last("cgroup-parent")
+        if !c.cgroup_parent.ends_with(".slice") || c.cgroup_parent.contains("/") { fail Usage { why: "docker: --cgroup-parent takes the name of one of your systemd slices, such as app.slice", code: 125 } }
+    }
+    networks(g, mut c)?
+    c
+}
+
+/// Podman's `--userns=keep-id` and `keep-id:uid=2000,gid=2000`: the caller's files belong to that user in the container, which
+/// also runs the command unless `--user` names another.
+priv fn keep_id(g: Given, mut c: core.Container) needs { core.Host } fails { Usage } {
+    let text = g.last("userns")
+    if text == "" || text == "host" { return }
+    let bad = Usage { why: "docker: --userns=$text isn't supported by clot, only keep-id and keep-id:uid=1000,gid=1000", code: 125 }
+    if text != "keep-id" && !text.starts_with("keep-id:") { fail bad }
+    let o = core.Owner { uid: core.Sys.getuid(), gid: core.Sys.getgid() }
+    if text.contains(":") {
+        for item in text[8..text.len()].clone().split(",") {
+            let (kind, value) = (item.split("=")[0].clone(), item.split("=").get(1) ?? "")
+            let n = std.text.parse_u64(value) ?? 65536
+            // A user's range usually has no numbers beyond this.
+            if n > 65535 || (kind != "uid" && kind != "gid") { fail bad }
+            if kind == "uid" { o.uid = n.to_u32() } else { o.gid = n.to_u32() }
+        }
+    }
+    c.keep_id = .Some(o)
+    if c.user == "" { c.user = "${o.uid}:${o.gid}" }
+}
+
+/// Podman's `--network pasta:--ipv4-only,--host-lo-to-ns-lo`. It asks for a network of its own that leads out through pasta,
+/// which is what every container here has. The last option lets published ports reach programs that listen on 127.0.0.1 only.
+priv fn pasta(text: str, mut c: core.Container) fails { Usage } {
+    for option in text.split(",") {
+        match option {
+            "" | "-4" | "--ipv4-only" => {},
+            "--host-lo-to-ns-lo" => { c.ports_to_loopback = true },
+            _ => fail Usage { why: "docker: pasta's $option isn't supported by clot", code: 125 },
+        }
+    }
+}
+
+fn check_platform(given: str) fails { Usage } {
+    let own = if std.os.host_cpu() is .Aarch64 { "linux/arm64" } else { "linux/amd64" }
+    if given != "" && given != own && given != "linux" { fail Usage { why: "docker: platform $given isn't supported: this machine runs $own", code: 125 } }
+}
+
+fn number(g: Given, name: str) -> u64 fails { Usage } {
+    std.text.parse_u64(g.last(name)) ?? fail Usage { why: "invalid argument \"${g.last(name)}\" for \"--$name\" flag: not a number", code: 125 }
+}
+
+fn environment(g: Given) -> Vec<str> needs { core.Host } fails { core.Failed } {
+    let out: Vec<str> = []
+    for path in g.all("env-file") { out.append_move(engine.parse_env_file(path)?) }
+    for item in g.all("env") { if engine.env_item(item) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// "key=value" items; a bare key has an empty value.
+fn pairs(items: Vec<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for item in items {
+        let equals = item.find("=") ?? item.len()
+        out.insert(item[0..equals].clone(), if equals < item.len() { item[equals + 1..item.len()].clone() } else { "" })
+    }
+    out
+}
+
+priv fn labels(g: Given) -> Map<str, str> needs { core.Host } fails { core.Failed } {
+    let items: Vec<str> = []
+    for path in g.all("label-file") { items.append_move(engine.parse_env_file(path)?) }
+    items.append_move(g.all("label"))
+    pairs(items)
+}
+
+priv fn exposed(g: Given) -> Vec<str> fails { core.Failed } {
+    let out: Vec<str> = []
+    for text in g.all("expose") { for port in engine.parse_ports(text)? { out.push("${port.container_port}/${port.protocol}") } }
+    out
+}
+
+priv fn health_of(g: Given) -> Option<core.Healthcheck> fails { core.Failed, Usage } {
+    if g.on("no-healthcheck") { return .Some(core.Healthcheck { probe: ["NONE"] }) }
+    let h = core.Healthcheck { probe: if g.has("health-cmd") { ["CMD-SHELL", g.last("health-cmd")] } else { [] } }
+    let plain = h.clone()
+    if g.has("health-interval") { h.interval = core.parse_duration(g.last("health-interval"))? }
+    if g.has("health-timeout") { h.timeout = core.parse_duration(g.last("health-timeout"))? }
+    if g.has("health-start-period") { h.start_period = core.parse_duration(g.last("health-start-period"))? }
+    if g.has("health-start-interval") { h.start_interval = core.parse_duration(g.last("health-start-interval"))? }
+    if g.has("health-retries") { h.retries = number(g, "health-retries")? }
+    if h.probe.len() == 0 && h == plain { .None } else { .Some(h) }
+}
+
+/// `--network` is a name, "host", "none", "container:x", or "name=x,alias=y,ip=z". `--ip` and `--network-alias` go with the first.
+priv fn networks(g: Given, mut c: core.Container) fails { Usage } {
+    let wanted = g.all("network")
+    wanted.append_move(g.all("net"))
+    for text in wanted {
+        if text == "host" || text == "none" || text.starts_with("container:") {
+            if wanted.len() > 1 { fail Usage { why: "docker: conflicting options: cannot attach both user-defined and non-user-defined network-modes", code: 125 } }
+            c.network_mode = text.clone()
+            return
+        }
+        let a = core.Attachment { network: if text == "default" { "bridge" } else { text.clone() } }
+        if text == "pasta" || text.starts_with("pasta:") {
+            pasta(text[std.num.min(6, text.len())..text.len()], mut c)?
+            a.network = "bridge"
+        } else if text.contains("=") {
+            for item in text.split(",") {
+                let value = item[(item.find("=") ?? 0) + 1..item.len()].clone()
+                match item.split("=")[0].clone() {
+                    "name" => a.network = value,
+                    "alias" => a.aliases.push(value),
+                    "ip" => a.ip = value,
+                    _ => fail Usage { why: "invalid argument \"$text\" for \"--network\" flag: invalid field $item", code: 125 },
+                }
+            }
+        }
+        c.networks.push(a)
+    }
+    let aliases = g.all("network-alias")
+    aliases.append_move(g.all("net-alias"))
+    if aliases.len() == 0 && !g.has("ip") { return }
+    if c.networks.len() == 0 { fail Usage { why: "docker: Error response from daemon: invalid config for network bridge: network-scoped aliases and addresses are only supported for user-defined networks", code: 125 } }
+    c.networks[0].aliases.append_move(move aliases)
+    if g.has("ip") { c.networks[0].ip = g.last("ip") }
+}

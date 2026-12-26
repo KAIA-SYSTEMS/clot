@@ -1,0 +1,103 @@
+namespace engine
+
+pub fn volume_create(p: core.Paths, name: str, labels: Map<str, str>, tmpfs: Option<str> = .None) -> core.Volume needs { images.Host } fails { core.Failed } {
+    let own = if name == "" { core.new_id()? } else { name.clone() }
+    let lock = core.lock_volumes(p, true)?
+    defer core.close(lock)
+    make_volume(p, own, name == "", labels, tmpfs)?
+}
+
+/// The volume of that name, made if it isn't there.
+priv fn make_volume(p: core.Paths, name: str, anonymous: bool, labels: Map<str, str>, tmpfs: Option<str>) -> core.Volume needs { core.Host } fails { core.Failed } {
+    if !plain_name(name) {
+        fail core.Failed { why: "create $name: \"$name\" includes invalid characters for a local volume name, only \"[a-zA-Z0-9][a-zA-Z0-9_.-]\" are allowed. If you intended to pass a host directory, use absolute path", code: 125 }
+    }
+    if (try core.load_volume(p, name)) is .Ok(v) { return v.clone() }
+    let v = core.Volume { name: name.clone(), created: std.sys.Clock.wall().ns.to_u64(), anonymous, labels: labels.clone(), tmpfs: tmpfs.clone() }
+    // Docker's mark, which cleaning scripts filter by.
+    if anonymous { v.labels.insert("com.docker.volume.anonymous", "") }
+    core.save_volume(p, v)?
+    v
+}
+
+/// Refuses, with Docker's message, while any container uses it.
+pub fn volume_remove(p: core.Paths, name: str, force: bool) needs { images.Host } fails { core.Failed } {
+    let lock = core.lock_volumes(p, false)?
+    defer core.close(lock)
+    clear_removed(p)
+    if (try core.load_volume(p, name)) is .Err(_) {
+        if force { return }
+        fail core.Failed { why: "get $name: no such volume" }
+    }
+    let users: Vec<str> = []
+    for c in core.containers(p) { for m in c.mounts { if m.kind is .Volume && m.source == name { users.push(c.id.clone()) } } }
+    if users.len() > 0 { fail core.Failed { why: "remove $name: volume is in use - [${std.text.join(users, ", ")}]" } }
+    sandbox.unmount_volume(p, name)
+    // Out of sight in one step, so that half of a volume is never mistaken for a whole one.
+    try { std.sys.Fs.rename(p.volume(name), p.volume(".gone-$name"))? } catch { _ => fail core.Failed { why: "remove $name: cannot delete ${p.volume(name)}" } }
+    clear_removed(p)
+}
+
+/// Also finishes removals that were interrupted. Call it with the volumes locked.
+priv fn clear_removed(p: core.Paths) needs { core.Host } {
+    for e in (std.sys.Fs.list("${p.root}/volumes") ?? []) {
+        if e.name.starts_with(".gone-") { let _ = try std.sys.Fs.remove_tree(p.volume(e.name)) }
+    }
+}
+
+/// Names the unnamed volumes, and adds one for every folder the image wants kept that nothing covers. Returns the new names.
+priv fn add_volumes(mut c: core.Container, image: images.Image) -> Vec<str> needs { core.Host } fails { core.Failed } {
+    for target in image.volumes {
+        let covered = false
+        for m in c.mounts { if trimmed(m.target) == trimmed(target) { covered = true } }
+        if !covered { c.mounts.push(core.Mount { kind: .Volume, target: target.clone() }) }
+    }
+    let added: Vec<str> = []
+    for m in mut c.mounts {
+        if !(m.kind is .Volume) || m.source != "" { continue }
+        m.source = core.new_id()?
+        m.anonymous = true
+        added.push(m.source.clone())
+    }
+    added
+}
+
+priv fn trimmed(path: str) -> str { std.text.strip_suffix(path, "/") ?? path.clone() }
+
+/// Makes the volumes that aren't there. An empty one starts with what the image has at that place.
+priv fn make_volumes(p: core.Paths, c: core.Container) needs { core.Host } fails { core.Failed } {
+    let empty: Vec<core.Mount> = []
+    for m in c.mounts {
+        if !(m.kind is .Volume) { continue }
+        sandbox.mount_volume(p, make_volume(p, m.source, m.anonymous, Map.new(), .None)?)?
+        if !m.no_copy && wants_filling(p, m.source) { empty.push(m.clone()) }
+    }
+    if empty.len() == 0 { return }
+    let side = core.split()?
+    if side.pid == 0 { side.finish(try fill(p, c, empty)) }
+    side.result()?
+}
+
+priv fn is_empty(dir: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.list(dir) ?? []).len() == 0 }
+
+/// Also when the last one to fill it was killed halfway.
+priv fn wants_filling(p: core.Paths, name: str) -> bool needs { std.sys.Fs } { is_empty(p.volume_data(name)) || (std.sys.Fs.exists(half_filled(p, name)) ?? false) }
+priv fn half_filled(p: core.Paths, name: str) -> str { "${p.volume(name)}/half-filled" }
+
+priv fn fill(p: core.Paths, c: core.Container, volumes: Vec<core.Mount>) needs { core.Host } fails { core.Failed } {
+    let root = sandbox.open_root(p, c, false)?
+    for m in volumes {
+        let source = core.open_in(root, m.target, core.O_PATH | core.O_DIRECTORY) ?? continue
+        let volume = core.open_path(p.volume(m.source), core.O_PATH | core.O_DIRECTORY)?
+        // Two containers can be created at once with the same new volume.
+        let data = core.open_path(p.volume_data(m.source), core.O_DIRECTORY)?
+        let _ = core.ok(try core.Sys.flock(data, 2), "lock the volume ${m.source}")?
+        if wants_filling(p, m.source) {
+            let mark = half_filled(p, m.source)
+            if (try std.sys.Fs.write_atomic(mark, std.bytes.of_str(""))) is .Err(_) { fail core.Failed { why: "cannot write $mark" } }
+            core.copy_tree(source, ".", volume, "_data", core.CopyRules {})?
+            let _ = try std.sys.Fs.remove(mark)
+        }
+        for fd in [source, volume, data] { core.close(fd) }
+    }
+}

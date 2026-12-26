@@ -1,0 +1,7 @@
+/// Types and on-disk state that every other clot package shares.
+Package {
+    name: "core"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: ["_exit", "accept4", "access", "bind", "chdir", "chmod", "chown", "close", "connect", "copy_file_range", "dup2", "fchdir", "fchmod", "fchown", "fchownat", "fcntl", "fgetxattr", "flistxattr", "flock", "fork", "fsetxattr", "ftruncate", "futimens", "getgid", "getpid", "getppid", "getsockname", "getuid", "inotify_add_watch", "inotify_init1", "ioctl", "kill", "lchown", "linkat", "listen", "memcpy", "mkdir", "mkdirat", "mknod", "mknodat", "mmap", "mount", "open", "openat", "pipe2", "poll", "prctl", "pwrite", "read", "recv", "recvfrom", "rmdir", "send", "sendfile", "sendto", "setgid", "setgroups", "sethostname", "setns", "setrlimit", "setsid", "setsockopt", "setuid", "shutdown", "signal", "signalfd", "sigprocmask", "sigwaitinfo", "socket", "socketpair", "statx", "symlink", "symlinkat", "syncfs", "syscall", "umask", "umount2", "unlinkat", "unshare", "utimensat", "waitpid", "write"] }
+}

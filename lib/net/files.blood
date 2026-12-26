@@ -1,0 +1,57 @@
+/// The three files Docker writes into /etc of every container.
+namespace net
+
+priv const LOCAL_HOSTS: str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::\tip6-localnet\nff00::\tip6-mcastprefix\nff02::1\tip6-allnodes\nff02::2\tip6-allrouters\n"
+
+/// Writes hosts, hostname and resolv.conf into the container's folder. Call before `sandbox.start`.
+/// `attach` adds the container's own addresses to hosts.
+pub fn write_files(p: core.Paths, c: core.Container) needs { core.Host } fails { core.Failed } {
+    if (try std.text.strip_prefix(c.network_mode, "container:")) is .Ok(other) { return share_files(p, c, core.find_container(p, other)?)? }
+    let host_mode = c.network_mode == "host"
+    let hosts = if host_mode { std.sys.Fs.read_text("/etc/hosts") ?? LOCAL_HOSTS } else { LOCAL_HOSTS.clone() }
+    for item in c.extra_hosts {
+        // "name:address", or "name=address", which IPv6 addresses need.
+        let parts = item.split_once("=") ?? item.split_once(":") ?? fail core.Failed { why: "bad format for add-host: \"$item\"", code: 125 }
+        let gateway = if host_mode { "127.0.0.1" } else { HOST_IP }
+        hosts.push("${if parts.after == "host-gateway" { gateway } else { parts.after }}\t${parts.before}\n")
+    }
+    let dir = p.container(c.id)
+    write("$dir/hosts", hosts)?
+    write("$dir/hostname", "${c.hostname}\n")?
+    write("$dir/resolv.conf", resolv_conf(p, c)?)?
+}
+
+/// Whoever shares a container's network finds the same names there.
+priv fn share_files(p: core.Paths, c: core.Container, other: core.Container) needs { core.Host } fails { core.Failed } {
+    for name in ["hosts", "hostname", "resolv.conf"] {
+        let from = "${p.container(other.id)}/$name"
+        write("${p.container(c.id)}/$name", std.sys.Fs.read_text(from) ?? fail core.Failed { why: "cannot read $from", code: 125 })?
+    }
+}
+
+priv fn resolv_conf(p: core.Paths, c: core.Container) -> str needs { core.Host } fails { core.Failed } {
+    let host = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+    if c.network_mode == "bridge" {
+        // See names.blood; it asks `dns` or the host's servers for what it doesn't know.
+        let out = "nameserver $NAME_SERVER\n"
+        for line in host.lines() { if line.starts_with("search ") { out.push("$line\n") } }
+        out.push("options ndots:0\n")
+        return out
+    }
+    if c.dns.len() == 0 { return host }
+    let out = ""
+    for server in c.dns { out.push("nameserver $server\n") }
+    out
+}
+
+priv fn write(path: str, text: str) needs { core.Host } fails { core.Failed } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { _ => fail core.Failed { why: "cannot write $path", code: 125 } }
+}
+
+/// In place: the container already has this very file mounted.
+priv fn append(path: str, text: str) needs { core.Sys } fails { core.Failed } {
+    // O_WRONLY | O_APPEND
+    let fd = core.open_path(path, 0x401)?
+    defer core.close(fd)
+    core.ok(try core.write_all(fd, std.bytes.of_str(text)), "write $path")?
+}

@@ -1,0 +1,350 @@
+/// Turns the first process in a container into the user's command.
+namespace sandbox
+
+priv const DEFAULT_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+/// Docker's fourteen default capabilities, and all 41.
+priv const DEFAULT_CAPS: u64 = 0xA80425FB
+priv const ALL_CAPS: u64 = 0x1FFFFFFFFFF
+
+priv const CAP_NAMES: [str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT",
+    "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE",
+    "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ",
+    "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+]
+priv const LIMIT_NAMES: [str; 16] = [
+    "cpu", "fsize", "data", "stack", "core", "rss", "nproc", "nofile", "memlock", "as", "locks", "sigpending", "msgqueue", "nice",
+    "rtprio", "rttime",
+]
+
+/// What a process gets to be, worked out before anything starts so that a bad option fails early.
+priv struct Rights { caps: u64, no_new_privs: bool, filtered: bool, limits: Vec<(i32, core.Rlimit)> }
+
+/// `known`: the image has a user with this number.
+priv struct User { uid: u32, gid: u32, groups: Vec<u32>, home: str, known: bool = false }
+
+/// One command, ready to run. `container.env` and `exec`'s are already merged.
+/// `swap` allows `be_the_caller`; `keep_id` says that the namespace already has users of its own. `make_cwd` creates a working directory that isn't there, as `run` does and `exec` doesn't.
+priv struct Command { args: Vec<str>, env: Vec<str>, cwd: str, make_cwd: bool = false, user: str, swap: bool, keep_id: bool }
+
+priv fn rights(c: core.Container, privileged: bool) -> Rights fails { core.Failed } {
+    let out = Rights { caps: capabilities(c)?, no_new_privs: false, filtered: true, limits: [] }
+    for option in c.security_opt {
+        match option.replace("=", ":") {
+            "no-new-privileges" | "no-new-privileges:true" => { out.no_new_privs = true },
+            "no-new-privileges:false" => {},
+            "seccomp:unconfined" => { out.filtered = false },
+            // clot uses neither AppArmor nor SELinux, so turning them off is already true.
+            "apparmor:unconfined" | "label:disable" => {},
+            _ => fail core.Failed { why: "clot doesn't support --security-opt $option", code: 125 },
+        }
+    }
+    if c.privileged || privileged {
+        out.caps = ALL_CAPS
+        out.filtered = false
+    }
+    for text in c.ulimits { out.limits.push(limit(text)?) }
+    out
+}
+
+priv fn capabilities(c: core.Container) -> u64 fails { core.Failed } {
+    let add: u64 = 0
+    let drop: u64 = 0
+    for name in c.cap_add { add |= capability(name)? }
+    for name in c.cap_drop { drop |= capability(name)? }
+    if add == ALL_CAPS { return ALL_CAPS & ~drop }
+    if drop == ALL_CAPS { return add }
+    DEFAULT_CAPS & ~drop | add
+}
+
+priv fn capability(given: str) -> u64 fails { core.Failed } {
+    let upper = std.text.ascii_upper_str(given)
+    let name = std.text.strip_prefix(upper, "CAP_") ?? upper.clone()
+    if name == "ALL" { return ALL_CAPS }
+    for i in 0..CAP_NAMES.len() { if CAP_NAMES[i] == name { return 1u64 << i } }
+    fail core.Failed { why: "invalid capability: \"$given\"", code: 125 }
+}
+
+/// "nofile=1024" or "nofile=1024:2048"; -1 is unlimited.
+priv fn limit(text: str) -> (i32, core.Rlimit) fails { core.Failed } {
+    let bad = core.Failed { why: "invalid ulimit argument: $text", code: 125 }
+    let parts = text.split_once("=") ?? fail bad
+    let kind: i32 = -1
+    for i in 0..LIMIT_NAMES.len() { if LIMIT_NAMES[i] == parts.before { kind = i.to_i32() } }
+    if kind < 0 { fail bad }
+    let values: Vec<i64> = []
+    for v in parts.after.split(":") { values.push(std.text.parse_i64(v) ?? fail bad) }
+    // -1 becomes the largest number, which is how the kernel spells unlimited.
+    let soft = values[0].to_u64()
+    (kind, core.Rlimit { soft, hard: if values.len() > 1 { values[1].to_u64() } else { soft } })
+}
+
+/// Docker's order: PATH, HOSTNAME, TERM, then the image's and the user's, where a repeated name keeps its first place.
+priv fn environment(c: core.Container, extra: Vec<str>, tty: bool) -> Vec<str> {
+    let out: Vec<str> = ["PATH=$DEFAULT_PATH", "HOSTNAME=${c.hostname}"]
+    if tty { out.push("TERM=xterm") }
+    for item in c.env { set_env(mut out, item) }
+    for item in extra { set_env(mut out, item) }
+    out
+}
+
+priv fn set_env(mut env: Vec<str>, item: str) {
+    let name = "${env_name(item)}="
+    for i in 0..env.len() {
+        if env[i].starts_with(name) {
+            env[i] = item.clone()
+            return
+        }
+    }
+    env.push(item.clone())
+}
+
+priv fn env_name(item: str) -> str {
+    let cut = item.find("=") ?? item.len()
+    item[0..cut].clone()
+}
+
+priv fn get_env(env: Vec<str>, name: str) -> Option<str> {
+    for item in env { if item.starts_with("$name=") { return .Some(item[name.len() + 1..item.len()].clone()) } }
+    .None
+}
+
+/// Rows of /etc/passwd or /etc/group in the container.
+priv fn rows(file: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return []
+    let out: Vec<Vec<str>> = []
+    for line in text.split("\n") {
+        let row: Vec<str> = [x.clone() for x in line.split(":")]
+        if row.len() >= 3 { out.push(row) }
+    }
+    out
+}
+
+priv fn number(s: str) -> Option<u32> {
+    let n = std.text.parse_u64(s) ?? return .None
+    .Some(n.to_u32())
+}
+
+/// Resolves "user", "uid", "user:group" or "uid:gid" as Docker does: names first, and a uid needs no entry.
+priv fn find_user(spec: str) -> User needs { std.sys.Fs } fails { core.Failed } {
+    let who = spec.clone()
+    let group = ""
+    if (try spec.split_once(":")) is .Ok(parts) {
+        who = parts.before.clone()
+        group = parts.after.clone()
+    }
+    if who == "" { who = "0" }
+    let user = User { uid: 0, gid: 0, groups: [], home: "/" }
+    let name = ""
+    for row in rows("/etc/passwd") {
+        if row.len() < 6 || (row[0] != who && row[2] != who) { continue }
+        name = row[0].clone()
+        user.known = true
+        user.uid = number(row[2]) ?? 0
+        user.gid = number(row[3]) ?? 0
+        user.home = row[5].clone()
+        break
+    }
+    if name == "" {
+        user.uid = number(who) ?? fail core.Failed { why: "unable to find user $who: no matching entries in passwd file", code: 126 }
+    }
+    if group != "" {
+        user.gid = find_group(group)?
+        return user
+    }
+    for row in rows("/etc/group") {
+        if name == "" || row.len() < 4 { continue }
+        for member in row[3].split(",") { if member == name { user.groups.push(number(row[2]) ?? continue) } }
+    }
+    user
+}
+
+priv fn find_group(group: str) -> u32 needs { std.sys.Fs } fails { core.Failed } {
+    for row in rows("/etc/group") { if row[0] == group { return number(row[2]) ?? 0 } }
+    number(group) ?? fail core.Failed { why: "unable to find group $group: no matching entries in group file", code: 126 }
+}
+
+priv fn use_io(io: Io, tty: bool) needs { core.Sys } fails { core.Failed } {
+    // Copies first: `io` may name 0, 1 and 2 in another order.
+    let from = [core.duplicate(io.stdin)?, core.duplicate(io.stdout)?, core.duplicate(io.stderr)?]
+    for i in 0..3 {
+        let _ = core.ok(try core.Sys.dup2(from[i], i.to_i32()), "connect standard input and output")?
+        core.close(from[i])
+    }
+    if tty { control_terminal()? }
+}
+
+/// TIOCSCTTY: Ctrl-C and window sizes reach the container.
+priv fn control_terminal() needs { core.Sys } fails { core.Failed } {
+    let _ = core.ok(try core.Sys.ioctl_int(0, 0x540E, 0), "take the terminal")?
+}
+
+/// Connects process 1 to the terminal the monitor has opened in this container's own /dev/pts, where it's the first one.
+/// Programs also look for it as /dev/console.
+priv fn take_terminal() needs { core.Host } fails { core.Failed } {
+    // O_RDWR | O_NOCTTY
+    let terminal = core.raise(core.open_path("/dev/pts/0", 0x102)?)?
+    use_io(Io { stdin: terminal, stdout: terminal, stderr: terminal }, true)?
+    core.close(terminal)
+    let top = core.open_path("/", core.O_PATH)?
+    bind_at(top, "/dev/pts/0", "/dev/console", false)?
+    core.close(top)
+}
+
+/// The caller may ignore or block signals, and both would survive into the command.
+priv fn reset_signals() needs { core.Sys } fails { core.Failed } {
+    for sig in 1i32..65 { core.Sys.signal(sig, 0) }
+    let none = core.SigSet { bits: [0; 16] }
+    let old = none
+    let _ = core.ok(try core.Sys.sigprocmask(2, none, mut old), "unblock signals")?
+}
+
+/// Becomes the command. Returns only by failing, with the exit code Docker uses.
+/// Root's capabilities last until exec, which cuts them to the bounding set. Until then no process of the container
+/// may look into this one, whose /proc/<pid>/exe is clot itself.
+priv fn become(cmd: Command, r: Rights) needs { core.Host } fails { core.Failed } {
+    let user = find_user(cmd.user)?
+    go_to(cmd.cwd, cmd.make_cwd)?
+    if cmd.keep_id { be_root()? }
+    if cmd.swap && !user.known { be_the_caller(user)? }
+    for (kind, value) in r.limits { set_limit(kind, value)? }
+    for cap in 0..41 {
+        // PR_CAPBSET_DROP
+        if !has(r.caps, cap) { let _ = core.ok(try core.Sys.prctl(24, cap, 0, 0, 0), "drop capabilities")? }
+    }
+    // PR_SET_NO_NEW_PRIVS
+    if r.no_new_privs { let _ = core.ok(try core.Sys.prctl(38, 1, 0, 0, 0), "no_new_privs")? }
+    if r.filtered { install_filter(r.caps)? }
+    // /dev/stdout and friends reopen these by path, which only their owner may do. It fails for /dev/null, rightly.
+    for fd in [0i32, 1, 2] { let _ = try core.Sys.fchown(fd, user.uid, user.gid) }
+    if !user.groups.contains(user.gid) { user.groups.push(user.gid) }
+    let _ = core.ok(try core.Sys.setgroups(user.groups.len(), user.groups), "set groups")?
+    let _ = core.ok(try core.Sys.setgid(user.gid), "become group ${user.gid}")?
+    let _ = core.ok(try core.Sys.setuid(user.uid), "become user ${user.uid}")?
+    core.Sys.umask(0o022)
+    // Close on exec whatever the caller left open: a folder of the host would be a way out.
+    let _ = core.ok(try core.Sys.close_range(436, 3, 0xFFFFFFFF, 4), "close files")?
+
+    let env = cmd.env.clone()
+    if get_env(env, "HOME") is .None { env.push("HOME=${user.home}") }
+    provide { std.mem.Arena } { run(cmd.args, env)? }
+}
+
+/// `docker run -u "$(id -u):$(id -g)" -v "$PWD:/work"` has to see the caller's files as its own, but in the holder's
+/// namespace the caller is 0. So such a process gets a namespace of its own where the two numbers have changed places.
+/// Not when the image has a user with that number: then the image's files belong to it, and they'd become someone else's.
+priv fn be_the_caller(user: User) needs { core.Host } fails { core.Failed } {
+    let uids = id_map("/proc/self/uid_map", user.uid)?
+    if uids is .None { return }
+    let gids = id_map("/proc/self/gid_map", user.gid)?
+    let go = core.pipe()?
+    let me = core.Sys.getpid()
+    // Written from outside: a process may map only one number for itself.
+    let helper = core.ok(try core.Sys.fork(), "fork")?
+    if helper == 0 {
+        core.close(go.b)
+        let written = try write_maps(go.a, me, uids ?? "", gids ?? "0 0 65536")
+        core.Sys.exit_now(if written is .Ok(_) { 0 } else { 1 })
+    }
+    core.close(go.a)
+    let _ = core.ok(try core.Sys.unshare(NEWUSER.to_i32()), "create a user namespace")?
+    let _ = core.ok(try core.write_all(go.b, std.bytes.of_str("g")), "talk to the helper")?
+    core.close(go.b)
+    if core.wait_for(helper)? != 0 { fail core.Failed { why: "cannot map user ${user.uid}", code: 125 } }
+}
+
+priv fn write_maps(go: i32, pid: i32, uids: str, gids: str) needs { core.Sys } fails { core.Failed } {
+    if core.read_up_to(go, 1)? != "g" { return }
+    core.put("/proc/$pid/uid_map", uids)?
+    core.put("/proc/$pid/gid_map", gids)?
+}
+
+/// The map in which `id` and 0 change places, if `id` is what the caller has on the host.
+priv fn id_map(file: str, id: u32) -> Option<str> needs { std.sys.Fs } fails { core.Failed } {
+    let text = std.sys.Fs.read_text(file) ?? fail core.Failed { why: "cannot read $file", code: 125 }
+    // Each line: the first number inside, the first outside, how many.
+    let numbers: Vec<u64> = []
+    for word in text.replace("\n", " ").split(" ") { if word != "" { numbers.push(std.text.parse_u64(word) ?? 0) } }
+    let n = id.to_u64()
+    if numbers.len() < 6 || numbers[1] != n || n == 0 || n >= numbers[5] { return .None }
+    .Some(swapped(id, numbers[5].to_u32()))
+}
+
+/// How many users the engine has besides root, from its own map.
+priv fn last_id(file: str) -> u32 needs { std.sys.Fs } fails { core.Failed } {
+    let words: Vec<str> = [w.clone() for w in (std.sys.Fs.read_text(file) ?? "").replace("\n", " ").split(" ") if w != ""]
+    if words.len() < 6 { fail core.Failed { why: "$file is too short", code: 125 } }
+    (std.text.parse_u64(words[5]) ?? 0).to_u32()
+}
+
+/// A map in which `id` and 0 have changed places, and all others up to `last` keep theirs.
+priv fn swapped(id: u32, last: u32) -> str {
+    if id == 0 { return "0 0 ${last + 1}\n" }
+    let lines = "0 $id 1\n$id 0 1\n"
+    if id > 1 { lines.push("1 1 ${id - 1}\n") }
+    if id < last { lines.push("${id + 1} ${id + 1} ${last - id}\n") }
+    lines
+}
+
+priv fn go_to(cwd: str, make: bool) needs { core.Sys } fails { core.Failed } {
+    let path = if cwd == "" { "/" } else { cwd.clone() }
+    let top = core.open_path("/", core.O_PATH)?
+    if !make && (try core.open_in(top, path, core.O_PATH | core.O_DIRECTORY)) is .Err(e) {
+        fail core.Failed { why: "chdir to cwd (\"$path\") set in config.json failed: ${reason(e)}", code: 127 }
+    }
+    let dir = place(top, path, true)?
+    let _ = core.ok(try core.Sys.fchdir(dir), "chdir to cwd (\"$path\")")?
+    core.close(dir)
+    core.close(top)
+}
+
+priv fn set_limit(kind: i32, value: core.Rlimit) needs { core.Sys } fails { core.Failed } {
+    if (try core.Sys.setrlimit(kind, value)) is .Ok(_) { return }
+    fail core.Failed { why: "ulimit ${LIMIT_NAMES[kind.to_u64()]}=${value.soft}:${value.hard} is above your own limit on this machine", code: 125 }
+}
+
+/// Like Docker: a program that isn't there, or that nobody may run, keeps the container from starting. One that is there and then
+/// doesn't run, because its interpreter is missing for example, is a command that ended with 255.
+priv fn run(args: Vec<str>, env: Vec<str>) needs { std.sys.ProcSys, core.Sys, std.mem.Arena } fails { core.Failed } {
+    let path = find_program(args[0], env)?
+    let e = execute(path, args, env)
+    let _ = try core.write_all(2, std.bytes.of_str("exec $path: ${reason(e)}\n"))
+    core.Sys.exit_now(255)
+}
+
+/// Becomes a program of the host, with the engine's view of users and mounts. Returns only by failing.
+pub fn become_program(p: core.Paths, args: Vec<str>, env: Vec<str>) needs { core.Host } fails { core.Failed } {
+    enter(p)?
+    provide { std.mem.Arena } { run(args, env)? }
+}
+
+priv fn find_program(name: str, env: Vec<str>) -> str needs { core.Sys, std.mem.Arena } fails { core.Failed } {
+    if !name.contains("/") {
+        for dir in (get_env(env, "PATH") ?? "").split(":") { if can_run("$dir/$name")? is .None { return "$dir/$name" } }
+        fail core.Failed { why: "exec: \"$name\": executable file not found in $$PATH", code: 127 }
+    }
+    let e = can_run(name)? ?? return name.clone()
+    if e.code == std.os.ENOENT { fail core.Failed { why: "exec: \"$name\": stat $name: no such file or directory", code: 127 } }
+    fail core.Failed { why: "exec: \"$name\": ${if core.is_dir(name) { "is a directory: " } else { "" }}${reason(e)}", code: 126 }
+}
+
+/// What keeps this user from running the file, if anything does.
+priv fn can_run(path: str) -> Option<std.os.Errno> needs { core.Sys, std.mem.Arena } fails { core.Failed } {
+    // X_OK
+    if (try core.Sys.access(core.cstr(path)?, 1)) is .Err(e) { return .Some(e) }
+    if core.is_dir(path) { return .Some(std.os.Errno { code: std.os.EACCES }) }
+    .None
+}
+
+/// Go's spelling, which scripts look for: "permission denied", "exec format error".
+priv fn reason(e: std.os.Errno) -> str {
+    // ENOEXEC, which Blood has no words for
+    if e.code == 8 { return "exec format error" }
+    std.text.ascii_lower_str(e.message())
+}
+
+priv fn execute(path: str, args: Vec<str>, env: Vec<str>) -> std.os.Errno needs { std.sys.ProcSys } {
+    try { let _ = std.sys.ProcSys.execve(path, args, env)? } catch { e => return e }
+    std.os.Errno { code: 0 }
+}

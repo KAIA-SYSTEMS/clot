@@ -1,0 +1,5 @@
+namespace core
+
+/// The host access every engine function asks for: write `needs { core.Host }` on anything public that
+/// touches the machine, so callers never change when an implementation does.
+pub bundle Host = { Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.os.Libc, std.sys.ProcSys }

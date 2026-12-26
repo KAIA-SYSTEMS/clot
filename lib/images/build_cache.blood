@@ -1,0 +1,141 @@
+/// What a build step made before, and the containers that steps work in.
+namespace images
+
+/// A layer that a step made, and when.
+struct Made { layer: str, created: str }
+
+/// All a step can see. Whatever could change its outcome has to be in here, except the values of secrets.
+@derive(std.Json) struct Seen {
+    op: str
+    text: str
+    docs: Vec<str> = []
+    layers: Vec<str>
+    env: Vec<str> = []
+    user: str = ""
+    cwd: str = ""
+    /// For `COPY`: what the copied files are.
+    files: str = ""
+}
+
+/// The answer from before, or the lock under which to make a new one. Someone else at the same step makes us wait for theirs.
+struct Look { key: str, lock: i32, made: Option<Made> }
+
+fn Builder.look(b: Builder, seen: Seen) -> Look needs { core.Host } fails { core.Failed } {
+    let key = oci.digest(std.json.encode(seen))
+    core.make_dir("${b.p.run}/steps")?
+    // A few thousand files at most; two steps that share one only wait for each other.
+    let lock = core.lock("${b.p.run}/steps/${key[0..3]}")?
+    Look { key: key.clone(), lock, made: if b.o.no_cache { .None } else { known_step(b.p, key) } }
+}
+
+priv fn known_step(p: core.Paths, key: str) -> Option<Made> needs { core.Host } {
+    let file = "${p.images()}/cache/$key"
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    let words = text.split(" ")
+    if words.len() != 2 || !whole(p, words[0]) { return .None }
+    // Its age counts from the last use.
+    let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(text))
+    .Some(Made { layer: words[0].clone(), created: words[1].clone() })
+}
+
+/// Forgets steps nobody used for so many seconds. Their layers go with the next `sweep`.
+fn forget_steps(p: core.Paths, seconds: u64) needs { core.Host } {
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let dir = core.open_path("${p.images()}/cache", core.O_DIRECTORY) ?? return
+    defer core.close(dir)
+    for e in (std.sys.Fs.list("${p.images()}/cache") ?? []) {
+        let i = core.info(dir, e.name) ?? continue
+        if i.changed + seconds.to_i64() <= now { let _ = try std.sys.Fs.remove("${p.images()}/cache/${e.name}") }
+    }
+}
+
+/// `docker builder prune`: the build cache, with what `RUN --mount=type=cache` kept, and the layers only it used.
+/// Returns the bytes it freed, or nothing if a build or a pull is busy with them.
+pub fn prune_cache(p: core.Paths, seconds: u64) -> Option<u64> needs { Host } fails { core.Failed } {
+    let .Some(lock) = hold_alone(p)? else { return .None }
+    defer core.close(lock)
+    let freed: u64 = 0
+    let before = layers_size(p)
+    forget_steps(p, seconds)
+    if seconds == 0 {
+        freed = size_of("${p.images()}/caches")
+        for e in (std.sys.Fs.list("${p.images()}/caches") ?? []) { let _ = try std.sys.Fs.remove_tree("${p.images()}/caches/${e.name}") }
+    }
+    sweep_held(p)?
+    .Some(freed + before - std.num.min(before, layers_size(p)))
+}
+
+/// A container that only a build step sees: without `config.json` nobody lists it, and `monitor.tidy` clears what a killed build left.
+struct Desk { c: core.Container, lock: i32 }
+
+fn Desk.new(p: core.Paths, root: str) -> Desk needs { core.Host } fails { core.Failed } {
+    let id = core.new_id()?
+    let c = core.Container { id: id.clone(), name: "build-${core.short(id)}", created: 0, image: "", image_id: "", root: root.clone(), hostname: "buildkitsandbox", network_mode: "host", auto_remove: true }
+    loop {
+        core.make_dir(p.container(id))?
+        let lock = core.lock_container(p, id)?
+        // `tidy` may have come between the two.
+        if std.sys.Fs.exists("${p.container(id)}/lock") ?? false { return Desk { c, lock } }
+        core.close(lock)
+    }
+}
+
+fn Desk.clear(d: Desk, p: core.Paths) needs { core.Host } {
+    // Whoever looked at the files here has them mounted still, and would delete the image's one by one. MNT_DETACH.
+    provide { std.mem.Arena } { let _ = try core.Sys.umount2(core.cstr("${p.container(d.c.id)}/merged") ?? return, 2) }
+    let _ = try std.sys.Fs.remove_tree(p.container(d.c.id))
+    core.close(d.lock)
+}
+
+/// Makes a layer of what was written at the desk. The marks of deleted files are already the ones that layers use.
+fn Builder.keep_layer(b: Builder, d: Desk, key: str) -> Made needs { core.Host } fails { core.Failed } {
+    let made = Made { layer: "sha256:${d.c.id}", created: std.time.format_rfc3339(std.sys.Clock.wall()) }
+    let dir = "${b.p.images()}/tmp/${d.c.id}"
+    core.make_dir(dir)?
+    try {
+        std.sys.Fs.write_atomic("$dir/unsafe", std.bytes.of_str(boot_id()))?
+        std.sys.Fs.rename("${b.p.container(d.c.id)}/upper", "$dir/fs")?
+        std.sys.Fs.write_atomic("$dir/size", std.bytes.of_str("${size_of("$dir/fs")}"))?
+        std.sys.Fs.rename(dir, layer_dir(b.p, made.layer))?
+        std.sys.Fs.write_atomic("${b.p.images()}/cache/$key", std.bytes.of_str("${made.layer} ${made.created}"))?
+    } catch { _ => fail core.Failed { why: "cannot store a layer; is the disk full?" } }
+    made
+}
+
+/// The bytes in the files below a folder.
+pub fn size_of(path: str) -> u64 needs { core.Host } {
+    let dir = core.open_path(path, core.O_DIRECTORY) ?? return 0
+    defer core.close(dir)
+    let total: u64 = 0
+    for e in (std.sys.Fs.list(path) ?? []) {
+        let i = core.info(dir, e.name) ?? continue
+        total += if i.kind is .Folder { size_of("$path/${e.name}") } else if i.kind is .File { i.size } else { 0 }
+    }
+    total
+}
+
+/// How many steps the build cache has, and the bytes in their layers.
+pub fn cache_size(p: core.Paths) -> (u64, u64) needs { std.sys.Fs } {
+    let count: u64 = 0
+    let total: u64 = 0
+    for e in (std.sys.Fs.list("${p.images()}/cache") ?? []) {
+        if e.name.starts_with("image-") { continue }
+        count += 1
+        total += layer_size(p, (std.sys.Fs.read_text("${p.images()}/cache/${e.name}") ?? "").split(" ")[0])
+    }
+    (count, total)
+}
+
+/// The bytes in all layers, of images and of the build cache.
+pub fn layers_size(p: core.Paths) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in (std.sys.Fs.list("${p.images()}/layers") ?? []) {
+        total += std.text.parse_u64(std.sys.Fs.read_text("${p.images()}/layers/${e.name}/size") ?? "") ?? 0
+    }
+    total
+}
+
+pub fn layer_size(p: core.Paths, layer: str) -> u64 needs { std.sys.Fs } {
+    if layer.len() < 24 { return 0 }
+    std.text.parse_u64(std.sys.Fs.read_text("${layer_dir(p, layer)}/size") ?? "") ?? 0
+}

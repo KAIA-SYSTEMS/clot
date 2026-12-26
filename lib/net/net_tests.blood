@@ -1,0 +1,32 @@
+namespace net
+
+priv fn question(name: str, kind: u16) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.new()
+    for n in [0x1234u16, 0x0100, 1, 0, 0, 0] { q.push_u16_be(n) }
+    for part in name.split(".") {
+        q.push_byte(part.len().to_u8())
+        q.push_str(part)
+    }
+    q.push_byte(0)
+    q.push_u16_be(kind)
+    q.push_u16_be(1)
+    q
+}
+
+test "a question's name is read in small letters, and broken ones are refused" {
+    let q = question("Db.Shop", 1)
+    let read = read_question(q) ?? fail core.Failed { why: "not read" }
+    assert read.name == "db.shop" && read.kind == 1 && read.end == q.len()
+    assert (read_question(question("ação", 1)) ?? fail core.Failed { why: "not read" }).name == "ação"
+    for size in 0..q.len() { assert read_question(q.view_range(0, size)) is .None }
+    q.put_u16_be(12, 0xC00C)
+    assert read_question(q) is .None
+}
+
+test "subnets overlap when either holds the other" {
+    let big = parse_subnet("172.16.0.0/12") ?? fail core.Failed { why: "not read" }
+    let small = parse_subnet("172.18.5.0/24") ?? fail core.Failed { why: "not read" }
+    let other = parse_subnet("172.32.0.0/16") ?? fail core.Failed { why: "not read" }
+    assert overlap(big, small) && overlap(small, big) && !overlap(big, other)
+    assert parse_subnet("1.2.3.4") is .None && parse_ip("1.2.3") is .None && parse_ip("1.2.3.256") is .None
+}

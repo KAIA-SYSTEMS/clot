@@ -1,0 +1,175 @@
+/// What clot stores and passes between packages. Records are JSON files; see docs/DESIGN.md.
+namespace core
+
+/// The one error type that crosses package borders. `why` is shown to the user as it is.
+/// `code` is the exit status the CLI should use (Docker: 1 general, 125 engine, 126/127 exec).
+@derive(std.Show, std.Eq) pub struct Failed { why: str, code: u8 = 1 }
+
+@derive(std.Json, std.Eq, std.Show, Copy) pub enum MountKind { Bind, Volume, Tmpfs }
+
+/// `source` is an absolute host path (Bind), a volume name (Volume) or empty (Tmpfs).
+@derive(std.Json, std.Eq, std.Show) pub struct Mount {
+    kind: MountKind
+    source: str = ""
+    target: str
+    read_only: bool = false
+    /// Tmpfs mount data such as "size=64m,mode=1777".
+    options: str = ""
+    /// An unnamed volume: `rm -v` and `run --rm` delete it.
+    anonymous: bool = false
+    /// Leaves a new volume empty instead of filling it with what the image has there.
+    no_copy: bool = false
+    /// Makes the host's folder when it is missing, as `-v` does and `--mount` doesn't.
+    make_source: bool = false
+}
+
+/// `host_ip` "" is every address, IPv4 and IPv6. `host_port` 0 asks for a free port; the one chosen is in `State.ports`.
+@derive(std.Json, std.Eq, std.Show) pub struct Port {
+    host_ip: str = ""
+    host_port: u64 = 0
+    container_port: u64
+    protocol: str = "tcp"
+}
+
+@derive(std.Json, std.Eq, std.Show) pub struct Attachment {
+    network: str
+    aliases: Vec<str> = []
+    /// Fixed address asked for by the user, or empty.
+    ip: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy) pub enum RestartPolicy { No, Always, OnFailure, UnlessStopped }
+
+/// `max_retries` 0 means no limit, and only OnFailure reads it.
+@derive(std.Json, std.Eq, std.Show, Copy) pub struct Restart { policy: RestartPolicy = .No, max_retries: u64 = 0 }
+
+/// `probe` is Docker's form: ["CMD", ...], ["CMD-SHELL", text] or ["NONE"]. Times are nanoseconds.
+@derive(std.Json, std.Eq, std.Show) pub struct Healthcheck {
+    probe: Vec<str>
+    interval: u64 = 30000000000
+    timeout: u64 = 30000000000
+    start_period: u64 = 0
+    start_interval: u64 = 5000000000
+    retries: u64 = 3
+}
+
+/// Everything decided when a container is created. Written once, never changed (rename excepted).
+@derive(std.Json, std.Eq, std.Show) pub struct Container {
+    id: str
+    name: str
+    created: u64
+    /// The image as the user typed it, and its config digest.
+    image: str
+    image_id: str
+    /// Its layers' folders from the top down, separated by ':', relative to `images/layers`.
+    root: str
+    entrypoint: Vec<str> = []
+    cmd: Vec<str> = []
+    env: Vec<str> = []
+    /// Empty means "/".
+    cwd: str = ""
+    /// "", "user", "uid", "user:group" or "uid:gid", resolved in the container's /etc/passwd.
+    user: str = ""
+    /// The user and group in here that are the caller on the host: `--userns=keep-id`. Without it that's root.
+    keep_id: Option<Owner> = .None
+    hostname: str = ""
+    labels: Map<str, str> = Map.new()
+    mounts: Vec<Mount> = []
+    ports: Vec<Port> = []
+    /// Published ports lead to 127.0.0.1 inside instead of the container's own address, for programs that listen only there.
+    ports_to_loopback: bool = false
+    exposed: Vec<str> = []
+    /// `-P`: a free host port for every exposed one. `create` adds them to `ports`.
+    publish_all: bool = false
+    /// "bridge" (use `networks`), "none", "host" or "container:<id>".
+    network_mode: str = "bridge"
+    networks: Vec<Attachment> = []
+    extra_hosts: Vec<str> = []
+    dns: Vec<str> = []
+    restart: Restart = Restart {}
+    health: Option<Healthcheck> = .None
+    stop_signal: str = ""
+    /// Seconds before SIGKILL.
+    stop_timeout: u64 = 10
+    tty: bool = false
+    stdin_open: bool = false
+    init: bool = false
+    read_only: bool = false
+    privileged: bool = false
+    auto_remove: bool = false
+    cap_add: Vec<str> = []
+    cap_drop: Vec<str> = []
+    security_opt: Vec<str> = []
+    ulimits: Vec<str> = []
+    sysctls: Map<str, str> = Map.new()
+    devices: Vec<str> = []
+    /// Limits: 0 means none. Bytes, billionths of a CPU, process count, bytes.
+    memory: u64 = 0
+    nano_cpus: u64 = 0
+    pids_limit: u64 = 0
+    /// A slice of the user's systemd to run in, or empty for the engine's own place.
+    cgroup_parent: str = ""
+    shm_size: u64 = 67108864
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy) pub enum Status { Created, Running, Paused, Restarting, Exited, Dead }
+@derive(std.Json, std.Eq, std.Show, Copy) pub enum Health { None, Starting, Healthy, Unhealthy }
+
+/// One network a running container is on.
+@derive(std.Json, std.Eq, std.Show) pub struct Endpoint { network: str, ip: str, mac: str, gateway: str, prefix: u64 }
+
+/// One health check that ran. Times are nanoseconds since 1970; `output` is its first 4 KB.
+@derive(std.Json, std.Eq, std.Show) pub struct Probe { start: u64, end: u64, exit_code: i32, output: str }
+
+/// What changes while a container lives. Only its monitor writes it.
+@derive(std.Json, std.Eq, std.Show) pub struct State {
+    status: Status = .Created
+    /// Host pid of the container's process 1, 0 when it isn't running.
+    pid: u64 = 0
+    exit_code: i32 = 0
+    error: str = ""
+    oom_killed: bool = false
+    started: u64 = 0
+    finished: u64 = 0
+    restarts: u64 = 0
+    health: Health = .None
+    failing_streak: u64 = 0
+    /// The last five health checks, oldest first.
+    probes: Vec<Probe> = []
+    stop_requested: bool = false
+    /// `Container.ports` with real host ports.
+    ports: Vec<Port> = []
+    endpoints: Vec<Endpoint> = []
+}
+
+@derive(std.Json, std.Eq, std.Show) pub struct Network {
+    id: str
+    name: str
+    created: u64
+    /// "bridge" is the only driver with a record; "host" and "none" are built in.
+    driver: str = "bridge"
+    subnet: str
+    gateway: str
+    internal: bool = false
+    labels: Map<str, str> = Map.new()
+}
+
+@derive(std.Json, std.Eq, std.Show) pub struct Volume {
+    name: str
+    created: u64
+    anonymous: bool = false
+    labels: Map<str, str> = Map.new()
+    /// Kept in memory, with these options for tmpfs. It lasts until the volume is removed or the engine stops.
+    tmpfs: Option<str> = .None
+}
+
+/// One command run inside a live container (`exec` and health checks).
+@derive(std.Json, std.Eq, std.Show) pub struct Exec {
+    args: Vec<str>
+    env: Vec<str> = []
+    cwd: str = ""
+    user: str = ""
+    tty: bool = false
+    stdin: bool = false
+    privileged: bool = false
+}

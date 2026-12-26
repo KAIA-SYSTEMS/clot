@@ -1,0 +1,160 @@
+/// `docker compose`: what goes before the command, and which containers belong to a project.
+namespace clot
+
+priv const COMPOSE_OPTIONS: str = "all-resources ansi= compatibility dry-run env-file= f,file= parallel= profile= progress= project-directory= p,project-name= verbose v,version"
+
+/// The version that containers are labelled with, and that scripts looking for "v2 or newer" see.
+const COMPOSE_VERSION: str = "5.0.0"
+
+fn compose_main(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let g = read_flags("compose", args, COMPOSE_OPTIONS, false)?
+    if g.on("version") { say("Docker Compose version v$COMPOSE_VERSION"); return 0 }
+    if g.words.len() == 0 { return compose_help() }
+    if g.on("dry-run") { fail Usage { why: "docker: compose --dry-run isn't supported by clot" } }
+    let from = compose.Source { name: g.last("project-name"), files: g.all("file"), profiles: g.all("profile"), env_files: g.all("env-file"), dir: g.last("project-directory") }
+    let verb = g.words[0].clone()
+    let rest = g.words.slice(1, g.words.len())
+    match verb {
+        "up" => compose_up(p, from, read_flags("compose up", rest, UP_OPTIONS)?)?,
+        "create" => compose_create(p, from, read_flags("compose create", rest, CREATE_OPTIONS)?)?,
+        "run" => compose_run(p, from, read_flags("compose run", rest, COMPOSE_RUN_OPTIONS, false)?)?,
+        "build" => compose_build(p, from, read_flags("compose build", rest, "build-arg= builder= m,memory= no-cache progress= pull push q,quiet with-dependencies")?)?,
+        "pull" => compose_pull(p, from, read_flags("compose pull", rest, "ignore-buildable ignore-pull-failures include-deps policy= q,quiet")?)?,
+        "down" => compose_down(p, from, read_flags("compose down", rest, "remove-orphans rmi= t,timeout= v,volumes")?)?,
+        "start" | "stop" | "restart" | "pause" | "unpause" => compose_change(p, from, read_flags("compose $verb", rest, "no-deps t,timeout=")?, verb)?,
+        "kill" => compose_change(p, from, read_flags("compose kill", rest, "remove-orphans s,signal=")?, verb)?,
+        "rm" => compose_change(p, from, read_flags("compose rm", rest, "a,all f,force s,stop v,volumes")?, verb)?,
+        "ps" => compose_ps(p, from, read_flags("compose ps", rest, "a,all filter= format= no-trunc orphans= q,quiet services status=")?)?,
+        "logs" => compose_logs(p, from, read_flags("compose logs", rest, "f,follow index= no-color no-log-prefix since= n,tail= t,timestamps until=")?)?,
+        "exec" => compose_exec(p, from, read_flags("compose exec", rest, "d,detach e,env= index= i,interactive privileged T,no-tty t,tty u,user= w,workdir=", false)?)?,
+        "port" => compose_port(p, from, read_flags("compose port", rest, "index= protocol=")?)?,
+        "config" | "convert" => compose_config(from, read_flags("compose config", rest, "format= images no-consistency no-interpolate no-normalize no-path-resolution o,output= profiles q,quiet resolve-image-digests services volumes networks hash= environment variables")?)?,
+        "ls" => compose_ls(p, read_flags("compose ls", rest, "a,all filter= format= q,quiet")?)?,
+        "version" => {
+            let v = read_flags("compose version", rest, "f,format= short")?
+            say(if v.on("short") { COMPOSE_VERSION.clone() } else if v.last("format") == "json" { "{\"version\":\"v$COMPOSE_VERSION\"}" } else { "Docker Compose version v$COMPOSE_VERSION" })
+            0
+        },
+        "help" => compose_help(),
+        _ => fail Usage { why: "unknown docker command: \"compose $verb\"" },
+    }
+}
+
+priv fn compose_help() -> u8 needs { std.sys.Stdio } {
+    say("Usage:  docker compose [OPTIONS] COMMAND\n\nCommands:  up down create start stop restart kill rm pause unpause run exec ps logs port build pull config ls version")
+    0
+}
+
+/// Progress goes to standard error: standard output is for answers.
+fn tell(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+fn load_project(from: compose.Source) -> compose.Project needs { images.Host } fails { core.Failed } {
+    let project = compose.load(from)?
+    for name in project.missing { tell("time=\"${std.time.format_rfc3339(std.sys.Clock.wall())}\" level=warning msg=\"The \\\"$name\\\" variable is not set. Defaulting to a blank string.\"") }
+    project
+}
+
+/// For commands about containers that are there already: a project's name is enough, without its files.
+fn known_project(from: compose.Source) -> compose.Project needs { images.Host } fails { core.Failed } {
+    if from.name != "" && from.files.len() == 0 { return compose.Project { name: from.name.clone(), dir: "", files: [], services: [] } }
+    let quiet = from.clone()
+    quiet.needs_env = false
+    try { load_project(quiet)? } catch { e => {
+        let name = std.sys.Env.var("COMPOSE_PROJECT_NAME") ?? ""
+        if name == "" { fail e }
+        compose.Project { name, dir: "", files: [], services: [] }
+    } }
+}
+
+/// One container of a project, as its labels say.
+struct Member { c: core.Container, service: str, number: u64, oneoff: bool }
+
+const LABEL: str = "com.docker.compose"
+
+fn label(c: core.Container, name: str) -> str { c.labels.get("$LABEL.$name") ?? "" }
+
+/// The project's containers of these services, or of all of them, by service and number. `run`'s are left out unless `oneoffs`.
+fn members(p: core.Paths, project: compose.Project, services: Vec<str>, oneoffs: bool = false) -> Vec<Member> needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let out: Vec<Member> = []
+    for c in core.containers(p) {
+        if label(c, "project") != project.name { continue }
+        let m = Member { c: c.clone(), service: label(c, "service"), number: std.text.parse_u64(label(c, "container-number")) ?? 1, oneoff: label(c, "oneoff") == "True" }
+        if (m.oneoff && !oneoffs) || (services.len() > 0 && !services.contains(m.service)) { continue }
+        out.push(m)
+    }
+    out.sort_by({ (a: Member, b: Member) -> Ordering => "${a.service} ${1000000 + a.number}".cmp("${b.service} ${1000000 + b.number}") })
+    // Docker goes by the name alone too when the files don't know the service, if the name is in the environment.
+    if project.files.len() == 0 || (std.sys.Env.var("COMPOSE_PROJECT_NAME") ?? "") != "" { return out }
+    for name in services {
+        let there = project.services.any({ (s: compose.Service) -> bool => s.name == name }) || out.any({ (m: Member) -> bool => m.service == name })
+        if !there { fail core.Failed { why: "no such service: $name" } }
+    }
+    out
+}
+
+/// The running container of a service that `exec` and `port` mean.
+fn one_member(p: core.Paths, project: compose.Project, service: str, index: str) -> core.Container needs { images.Host } fails { core.Failed } {
+    for m in members(p, project, [service.clone()])? {
+        if (index == "" || index == "${m.number}") && core.alive(p, m.c.id) { return m.c.clone() }
+    }
+    fail core.Failed { why: "service \"$service\" is not running" }
+}
+
+/// Groups to handle one after the other: a container comes after those of the services it depends on.
+/// The labels tell, so that it also works without the project's files.
+fn in_order(all: Vec<Member>) -> Vec<Vec<Member>> {
+    let out: Vec<Vec<Member>> = []
+    let left = all.clone()
+    while left.len() > 0 {
+        let names: Vec<str> = [m.service.clone() for m in left if !m.oneoff]
+        let next: Vec<Member> = [m.clone() for m in left if !waits(m, names)]
+        // Services that wait for each other, from two versions of the files.
+        if next.len() == 0 { next = left.clone() }
+        let ids: Vec<str> = [m.c.id.clone() for m in next]
+        left = [m.clone() for m in left if !ids.contains(m.c.id)]
+        out.push(next)
+    }
+    out
+}
+
+/// The label is "db:service_healthy:false,cache:service_started:false".
+priv fn waits(m: Member, names: Vec<str>) -> bool {
+    for d in label(m.c, "depends_on").split(",") { if d != "" && d.split(":")[0] != m.service && names.contains(d.split(":")[0].clone()) { return true } }
+    false
+}
+
+/// What can be done to a container, and the word that says it's done. `Discard` removes it only if it doesn't run.
+@derive(Copy) enum Change { Start, Stop, Restart, Kill, Remove, Discard, Pause, Unpause }
+
+/// Does it to all of them at the same time. `timeout` "" is each container's own.
+fn change_all(p: core.Paths, all: Vec<Member>, change: Change, timeout: str = "", signal: str = "", volumes: bool = false) needs { images.Host } fails { core.Failed } {
+    let sides: Vec<core.Side> = []
+    for m in all {
+        let side = core.split()?
+        if side.pid == 0 { side.finish(try change_one(p, m.c, change, timeout, signal, volumes)) }
+        sides.push(side)
+    }
+    let first: Option<core.Failed> = .None
+    let done = match change { .Start => "Started", .Stop => "Stopped", .Restart => "Restarted", .Kill => "Killed", .Remove | .Discard => "Removed", .Pause => "Paused", .Unpause => "Unpaused" }
+    for i in 0..sides.len() {
+        match try sides[i].result() {
+            .Ok(_) => tell(" Container ${all[i].c.name} $done"),
+            .Err(e) => { tell(" Container ${all[i].c.name} Error ${e.why}"); if first is .None { first = .Some(e.clone()) } },
+        }
+    }
+    if first is .Some(e) { fail e.clone() }
+}
+
+priv fn change_one(p: core.Paths, c: core.Container, change: Change, timeout: str, signal: str, volumes: bool) needs { images.Host } fails { core.Failed } {
+    let seconds = if timeout == "" { c.stop_timeout } else { std.text.parse_u64(timeout) ?? fail core.Failed { why: "invalid timeout $timeout" } }
+    match change {
+        .Start => engine.start(p, c)?,
+        .Stop => monitor.stop(p, c, seconds)?,
+        .Restart => engine.restart(p, c, seconds)?,
+        .Kill => monitor.kill(p, c.id, if signal == "" { "KILL" } else { signal })?,
+        .Remove => engine.remove(p, c, true, volumes)?,
+        .Discard => engine.remove(p, c, false, volumes)?,
+        .Pause => monitor.pause(p, c.id, true)?,
+        .Unpause => monitor.pause(p, c.id, false)?,
+    }
+}

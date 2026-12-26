@@ -1,0 +1,614 @@
+/// The monitor process itself: one thread, one loop, one container.
+namespace monitor
+
+/// How far the client of `docker run` may fall behind before the container waits for it, as it would on a pipe;
+/// and how far an extra `attach` may before it is cut off.
+const FIRST_BEHIND: u64 = 1000000
+const OTHER_BEHIND: u64 = 8000000
+
+/// `typing`: it has sent input for the command, and waits when that isn't read.
+struct Client { fd: i32, inbox: std.bytes.Bytes, out: core.Queue, first: bool, watching: bool, typing: bool = false, gone: bool = false }
+
+struct Monitor {
+    p: core.Paths
+    c: core.Container
+    state: core.State
+    log: Log
+    /// Descriptors; -1 when closed.
+    lock: i32
+    /// Where the starter waits for word of the first start.
+    ready: i32
+    door: i32
+    signals: i32
+    /// Closing it, by dying too, makes the keeper end the container. See `sandbox.guard`.
+    keeper: i32 = -1
+    /// Readable once the holder is gone, and with it the network and the way out.
+    holder: i32
+    output: i32 = -1
+    errors: i32 = -1
+    input: i32 = -1
+    /// Bytes for the command's stdin, and whether to close it after them.
+    typed: core.Queue
+    typed_all: bool = false
+    clients: Vec<Client> = []
+    size: core.Winsize
+    pid: i32 = 0
+    /// Wait status of `pid` once it has ended.
+    ended: Option<i32> = .None
+    ports: Vec<net.Listener> = []
+    forwarder: i32 = 0
+    /// How often the forwarder was started since the container was.
+    forwarded: u64 = 0
+    names: net.Names
+    /// Someone asked it to stop, or the machine is going down: no restarts.
+    stopping: bool = false
+    /// Monotonic time in ns at which a stop has taken too long and SIGKILL follows; 0 is never.
+    kill_at: u64 = 0
+    /// The last record couldn't be written, because the disk is full for example.
+    unsaved: bool = false
+    leaving: bool = false
+    check: Check
+}
+
+/// Runs in a fresh child of `sandbox.fork`. `ready` gets "ok" or why the start failed; `first` is the socket of the
+/// `docker run` that started this, or -1. Never returns.
+fn live(p: core.Paths, c: core.Container, ready: i32, first: i32, size: core.Winsize) needs { core.Host } {
+    let failed = try oversee(p, c, ready, first, size)
+    if failed is .Err(e) { let _ = try core.write_all(ready, std.bytes.of_str("${e.code} ${e.why}")) }
+    core.Sys.exit_now(0)
+}
+
+fn oversee(p: core.Paths, c: core.Container, ready: i32, first: i32, size: core.Winsize) needs { core.Host } fails { core.Failed } {
+    core.be_called("clot-monitor")?
+    let m = prepare(p, c, ready, first, size)?
+    try {
+        if publishes(c) { m.ports = net.listen(c.ports)? }
+        m.begin()?
+    } catch { e => {
+        m.give_up(e)
+        fail e
+    } }
+    // Whoever started it may be gone by now. The container runs, so that changes nothing.
+    let _ = try core.write_all(ready, std.bytes.of_str("ok"))
+    core.close(ready)
+    m.ready = -1
+
+    let delay: u64 = 100
+    while true {
+        while m.ended is .None { m.turn(-1) }
+        let ran = m.finish_run()
+        if !m.wants_restart() { break }
+        if ran > 10000000000 { delay = 100 }
+        if !m.rest(delay) { break }
+        delay = std.num.min(delay * 2, 60000)
+        if (try m.begin()) is .Err(e) {
+            m.state.status = .Exited
+            m.state.error = e.why
+            m.state.exit_code = e.code.to_i32()
+            break
+        }
+        m.state.restarts += 1
+        m.save()
+    }
+    m.leave()
+}
+
+fn prepare(p: core.Paths, c: core.Container, ready: i32, first: i32, size: core.Winsize) -> Monitor needs { core.Host } fails { core.Failed } {
+    let dir = p.container(c.id)
+    let _ = core.ok(try core.Sys.setsid(), "setsid")?
+    let null = core.open_path("/dev/null", 2)?
+    for fd in [0i32, 1, 2] { let _ = core.ok(try core.Sys.dup2(null, fd), "dup2")? }
+    core.close(null)
+    provide { std.mem.Arena } { let _ = core.ok(try core.Sys.chdir(c"/"), "chdir /")? }
+    // SIGPIPE: a client that left shows up as an error on write.
+    core.Sys.signal(13, 1)
+    // CHLD, and TERM INT HUP QUIT, which systemd sends to everything at shutdown. The container gets its own.
+    let caught = core.signals([17i32, 15, 2, 1, 3])?
+
+    let lock = provide { std.mem.Arena } {
+        // O_RDWR | O_CREAT | O_CLOEXEC
+        core.raise(core.ok(try core.Sys.open(core.cstr("$dir/monitor.lock")?, 0x80042, 0o600), "open the monitor's lock")?)?
+    }
+    take_lock(lock)?
+    // What `wait` reads if this process is killed.
+    note_exit(lock, 137)
+
+    let old = core.load_state(p, c.id)?
+    let _ = try std.sys.Fs.remove("$dir/attach.sock")
+    let m = Monitor {
+        p: p.clone(), c: c.clone(), state: core.State { restarts: 0, started: old.started, finished: old.finished }, log: Log.open(dir)?,
+        lock, ready, holder: core.raise(sandbox.find_process(sandbox.holder(p)?)?)?, door: open_door(dir)?, signals: caught, typed: core.Queue.new(), size, check: Check.new(), names: net.Names.none(),
+    }
+    if first >= 0 {
+        core.unblock(first)?
+        m.clients.push(Client { fd: first, inbox: std.bytes.Bytes.new(), out: core.Queue.new(), first: true, watching: true })
+    }
+    m
+}
+
+/// Others hold it for a moment, to see whether the container runs. Longer means that it does: whoever started that one was
+/// killed, and with it the container's own lock, before this one looked.
+priv fn take_lock(lock: i32) needs { core.Host } fails { core.Failed } {
+    for _ in 0..400 {
+        // LOCK_EX | LOCK_NB
+        if (try core.Sys.flock(lock, 6)) is .Ok(_) { return }
+        core.sleep_ms(5)
+    }
+    fail core.Failed { why: "the container was started by someone else just now", code: 125 }
+}
+
+/// Three digits at the start of the lock file, written in place.
+fn note_exit(lock: i32, code: i32) needs { core.Sys } {
+    let padded = "00$code"
+    let _ = try core.Sys.pwrite(lock, std.bytes.of_str(padded[padded.len() - 3..padded.len()]), 0)
+}
+
+fn publishes(c: core.Container) -> bool { c.ports.len() > 0 && c.network_mode == "bridge" }
+
+/// Starts the container's command, following "Starting a container" in docs/DESIGN.md.
+fn Monitor.begin(mut m: Monitor) needs { core.Host } fails { core.Failed } {
+    m.ended = .None
+    m.typed = core.Queue.new()
+    m.typed_all = false
+    net.write_files(m.p, m.c)?
+    let io = m.open_io()?
+    let started = try sandbox.start(m.p, m.c, io)
+    if started is .Err(e) {
+        close_io(io)
+        fail e.clone()
+    }
+    let s = started?
+    close_io(io)
+    m.pid = s.pid
+    let connected = try m.connect()
+    if connected is .Err(e) {
+        let _ = try core.Sys.kill(m.pid, 9)
+        let _ = try sandbox.release(move s)
+        let _ = try core.wait_for(m.pid)
+        m.let_go()
+        let _ = try sandbox.finish(m.p, m.c)
+        fail e.clone()
+    }
+    let wired = connected?
+    m.state.endpoints = wired.endpoints.clone()
+    m.names = wired.names
+    if (try sandbox.release(move s)) is .Err(e) {
+        m.names.close()
+        net.detach(m.p, m.c, m.state.endpoints)
+        m.let_go()
+        let _ = try sandbox.finish(m.p, m.c)
+        fail e.clone()
+    }
+    m.state = core.State {
+        status: .Running, pid: m.pid.to_u64(), started: now(), finished: m.state.finished, restarts: m.state.restarts,
+        ports: [l.port.clone() for l in m.ports], endpoints: m.state.endpoints.clone(),
+    }
+    m.begin_checks()
+    m.forwarded = 0
+    if (try m.announce()) is .Err(e) {
+        let _ = try core.Sys.kill(m.pid, 9)
+        m.ended = .Some(core.wait_for(m.pid) ?? 137)
+        let _ = m.finish_run()
+        fail e.clone()
+    }
+}
+
+/// Other commands find a container by its record, so one that can't be written is a failed start.
+priv fn Monitor.announce(mut m: Monitor) needs { core.Host } fails { core.Failed } {
+    core.save_state(m.p, m.c.id, m.state)?
+    m.forward()?
+}
+
+priv fn Monitor.connect(mut m: Monitor) -> net.Attached needs { core.Host } fails { core.Failed } {
+    m.keeper = sandbox.guard(m.pid)?
+    m.give_terminal()?
+    net.attach(m.p, m.c, m.pid)?
+}
+
+fn Monitor.let_go(mut m: Monitor) needs { core.Sys } {
+    if m.keeper >= 0 { core.close(m.keeper) }
+    m.keeper = -1
+}
+
+/// The container's side of its standard streams. The monitor keeps the other ends.
+fn Monitor.open_io(mut m: Monitor) -> sandbox.Io needs { core.Host } fails { core.Failed } {
+    if m.c.tty {
+        // Its terminal can only be made once it has a /dev/pts: see `give_terminal`.
+        let null = core.raise(core.open_path("/dev/null", 2)?)?
+        return sandbox.Io { stdin: null, stdout: null, stderr: null }
+    }
+    let out = core.pipe()?
+    let err = core.pipe()?
+    for fd in [out.a, err.a] { core.unblock(fd)? }
+    m.output = out.a
+    m.errors = err.a
+    if !m.c.stdin_open { return sandbox.Io { stdin: core.raise(core.open_path("/dev/null", 0)?)?, stdout: out.b, stderr: err.b } }
+    let input = core.pipe()?
+    core.unblock(input.b)?
+    m.input = input.b
+    sandbox.Io { stdin: input.a, stdout: out.b, stderr: err.b }
+}
+
+/// While the container waits at its gate; it opens the other side itself.
+fn Monitor.give_terminal(mut m: Monitor) needs { core.Host } fails { core.Failed } {
+    if !m.c.tty { return }
+    let terminal = open_terminal(m.pid, m.size)?
+    core.close(terminal.b)
+    core.unblock(terminal.a)?
+    m.output = terminal.a
+    if m.c.stdin_open { m.input = core.duplicate(terminal.a)? }
+}
+
+fn close_io(io: sandbox.Io) needs { core.Sys } {
+    core.close(io.stdin)
+    if io.stdout != io.stdin { core.close(io.stdout) }
+    if io.stderr != io.stdout { core.close(io.stderr) }
+}
+
+fn Monitor.forward(mut m: Monitor) needs { core.Host } fails { core.Failed } {
+    if m.ports.len() == 0 || m.state.endpoints.len() == 0 { return }
+    m.forwarded += 1
+    let me = core.Sys.getpid()
+    let child = core.ok(try core.Sys.fork(), "fork")?
+    if child != 0 {
+        m.forwarder = child
+        return
+    }
+    m.become_helper(me)
+    m.names.close()
+    let ports: Vec<net.Listener> = [net.Listener { fd: l.fd, port: l.port.clone() } for l in m.ports]
+    let _ = try {
+        if m.c.ports_to_loopback { net.serve(m.pid, move ports, "127.0.0.1")? } else { net.serve(sandbox.holder(m.p)?, move ports, m.state.endpoints[0].ip)? }
+    }
+    core.Sys.exit_now(1)
+}
+
+/// In a fresh child that goes on by itself: it must not outlive the monitor, nor hold its lock and streams open.
+fn Monitor.become_helper(m: Monitor, monitor: i32) needs { core.Sys } {
+    let _ = try core.Sys.prctl(1, 9, 0, 0, 0)
+    // It may have died before that call.
+    if core.Sys.getppid() != monitor { core.Sys.exit_now(1) }
+    for fd in [m.lock, m.ready, m.door, m.signals, m.output, m.errors, m.input, m.log.fd, m.keeper, m.holder] { if fd >= 0 { core.close(fd) } }
+    for c in m.clients { core.close(c.fd) }
+    core.unblock_signals()
+}
+
+/// A long answer to a name lookup takes a connection, which may have to wait for a server outside.
+fn Monitor.answer_connection(m: Monitor) needs { core.Host } {
+    let client = net.accept(m.names.tcp) ?? return
+    let me = core.Sys.getpid()
+    if (core.Sys.fork() ?? -1) == 0 {
+        m.become_helper(me)
+        let _ = try net.serve_connection(client, m.p, m.c, m.state.endpoints)
+        core.Sys.exit_now(0)
+    }
+    core.close(client)
+}
+
+/// Waits for something to happen, at most `timeout` milliseconds, and deals with it.
+fn Monitor.turn(mut m: Monitor, timeout: i64) needs { core.Host } {
+    let held = false
+    for c in m.clients { if c.first && c.out.len() > FIRST_BEHIND { held = true } }
+    let fds: Vec<core.PollFd> = [
+        core.watch(m.signals, core.POLLIN), core.watch(m.door, core.POLLIN), core.watch(if held { -1 } else { m.output }, core.POLLIN), core.watch(if held { -1 } else { m.errors }, core.POLLIN),
+        core.watch(if m.typed.len() > 0 { m.input } else { -1 }, core.POLLOUT), core.watch(m.check.output, core.POLLIN),
+        core.watch(m.names.udp, core.POLLIN), core.watch(m.names.out, core.POLLIN), core.watch(m.names.tcp, core.POLLIN), core.watch(m.holder, core.POLLIN),
+    ]
+    let fixed = fds.len()
+    // While the command doesn't read, its input waits in the client's pipe instead of here.
+    let full = m.typed.len() >= FIRST_BEHIND
+    for c in m.clients { fds.push(core.watch(c.fd, (if full && c.typing { 0 } else { core.POLLIN }) | (if c.out.len() > 0 { core.POLLOUT } else { 0 }))) }
+    core.wait_any(mut fds, m.until_check(m.until_kill(timeout)))
+
+    if fds[2].revents != 0 { let _ = m.read_output('o') }
+    if fds[3].revents != 0 { let _ = m.read_output('e') }
+    if fds[4].revents != 0 { m.feed() }
+    if fds[5].revents != 0 { m.read_check() }
+    if fds[6].revents != 0 { m.names.take_question(m.p, m.c, m.state.endpoints) }
+    if fds[7].revents != 0 { m.names.take_answer() }
+    if fds[8].revents != 0 { m.answer_connection() }
+    if fds[9].revents != 0 { m.lose_holder() }
+    for i in fixed..fds.len() { if fds[i].revents != 0 { m.serve_client(i - fixed) } }
+    if fds[1].revents != 0 { m.let_in() }
+    if fds[0].revents != 0 { m.take_signals() }
+    m.tick_check()
+    m.tick_kill()
+    if m.unsaved { m.save() }
+    m.forget_clients()
+}
+
+/// The poll timeout that also wakes up to end a stop that takes too long, and to write a record again.
+priv fn Monitor.until_kill(m: Monitor, timeout: i64) -> i64 needs { std.sys.Clock } {
+    let most: i64 = if m.unsaved { 1000 } else { timeout }
+    if m.kill_at > 0 {
+        let at = std.sys.Clock.now()
+        let left = if m.kill_at > at { ((m.kill_at - at) / 1000000 + 1).to_i64() } else { 0 }
+        most = if most < 0 { left } else { std.num.min(most, left) }
+    }
+    if timeout < 0 { most } else { std.num.min(most, timeout) }
+}
+
+/// It's the monitor that counts, so a stop goes through even when the command that asked for it is killed.
+priv fn Monitor.tick_kill(mut m: Monitor) needs { core.Host } {
+    if m.kill_at == 0 || std.sys.Clock.now() < m.kill_at { return }
+    m.kill_at = 0
+    let _ = m.signal(9)
+}
+
+/// The next command starts a new holder, with other namespaces than this container's. So this one ends, as at a shutdown.
+priv fn Monitor.lose_holder(mut m: Monitor) needs { core.Sys } {
+    core.close(m.holder)
+    m.holder = -1
+    m.leaving = true
+    m.let_go()
+}
+
+/// False when there was nothing to read.
+fn Monitor.read_output(mut m: Monitor, kind: u8) -> bool needs { core.Host } {
+    let fd = if kind == 'o' { m.output } else { m.errors }
+    let data = std.bytes.Bytes.new()
+    if core.take(fd, mut data) is .None {
+        core.close(fd)
+        if kind == 'o' { m.output = -1 } else { m.errors = -1 }
+        return false
+    }
+    if data.len() == 0 { return false }
+    m.log.add(kind, data)
+    for c in mut m.clients { if c.watching { c.tell(kind, data) } }
+    true
+}
+
+/// Queues a message and sends what fits. Cuts off a client that is too far behind, unless it's the one from `run`.
+fn Client.tell(mut c: Client, kind: u8, body: [u8]) needs { core.Sys } {
+    if c.gone { return }
+    frame(mut c.out, kind, body)
+    if !c.out.flush(c.fd) || (!c.first && c.out.len() > OTHER_BEHIND) { c.gone = true }
+}
+
+/// Passes waiting input on to the command.
+fn Monitor.feed(mut m: Monitor) needs { core.Sys } {
+    if m.input < 0 { return }
+    if !m.typed.flush(m.input) || (m.typed_all && m.typed.len() == 0) {
+        core.close(m.input)
+        m.input = -1
+    }
+}
+
+fn Monitor.let_in(mut m: Monitor) needs { core.Sys } {
+    let from = core.SockAddr { bytes: [0; 128] }
+    let len = core.CInt { value: 128 }
+    // SOCK_NONBLOCK | SOCK_CLOEXEC
+    if (try core.Sys.accept4(m.door, mut from, mut len, 0x80800)) is .Ok(fd) {
+        m.clients.push(Client { fd, inbox: std.bytes.Bytes.new(), out: core.Queue.new(), first: false, watching: false })
+    }
+}
+
+fn Monitor.serve_client(mut m: Monitor, i: u64) needs { core.Host } {
+    if !m.clients[i].out.flush(m.clients[i].fd) { m.clients[i].gone = true }
+    let fd = m.clients[i].fd
+    if core.take(fd, mut m.clients[i].inbox) is .None { m.clients[i].gone = true }
+    let at: u64 = 0
+    while next_frame(m.clients[i].inbox, at) is .Some(f) {
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(m.clients[i].inbox.view_range(f.from, f.to))
+        let answer = m.obey(f.kind, body, m.clients[i].first)
+        if f.kind == 'a' { m.clients[i].watching = true }
+        if f.kind == 'i' { m.clients[i].typing = true }
+        if answer is .Some(why) { m.clients[i].tell(if why == "" { 'y' } else { 'n' }, std.bytes.of_str(why)) }
+        at = f.to
+    }
+    m.clients[i].inbox.consume(at)
+}
+
+/// Does what a client asks. Returns "" for done, a reason for refused, and None when no answer is due.
+fn Monitor.obey(mut m: Monitor, kind: u8, body: std.bytes.Bytes, first: bool) -> Option<str> needs { core.Host } {
+    match kind {
+        'i' => {
+            if m.input >= 0 {
+                m.typed.data.push_bytes(body)
+                m.feed()
+            }
+            .None
+        },
+        'e' => {
+            // Only the end of `docker run -i`'s input is the end of the command's.
+            if first {
+                m.typed_all = true
+                m.feed()
+            }
+            .None
+        },
+        'w' => {
+            m.size = core.Winsize { rows: two(body, 0), cols: two(body, 2), xpixel: 0, ypixel: 0 }
+            if m.c.tty && m.output >= 0 { resize(m.output, m.size) }
+            .None
+        },
+        'k' => .Some(m.signal(body.byte(0).to_i32())),
+        's' => {
+            m.stopping = true
+            let end = std.sys.Clock.now() + (two(body, 1).to_u64() | (two(body, 3).to_u64() << 16)) * 1000000000
+            m.kill_at = if m.kill_at == 0 { end } else { std.num.min(m.kill_at, end) }
+            .Some(m.signal(body.byte(0).to_i32()))
+        },
+        'p' => .Some(m.freeze(true)),
+        'u' => .Some(m.freeze(false)),
+        _ => .None,
+    }
+}
+
+fn two(b: std.bytes.Bytes, at: u64) -> u16 { if b.len() < at + 2 { 0 } else { b.byte(at).to_u16() | (b.byte(at + 1).to_u16() << 8) } }
+
+fn Monitor.signal(mut m: Monitor, number: i32) -> str needs { core.Host } {
+    // As in Docker, a signal that is meant to end it also ends the restarts, even while it waits for the next one.
+    let last = number == 9 || number == (signal_number(m.c.stop_signal) ?? 15)
+    if last { m.stopping = true }
+    if m.pid == 0 || m.ended is .Some(_) { return "" }
+    let sent = try core.Sys.kill(m.pid, number)
+    // A frozen process can't even die of SIGKILL.
+    if m.stopping && m.state.status == .Paused { m.freeze(false) }
+    if sent is .Err(e) { e.message() } else { "" }
+}
+
+fn Monitor.freeze(mut m: Monitor, on: bool) -> str needs { core.Host } {
+    if on && m.state.status == .Paused { return "Container ${m.c.id} is already paused" }
+    if !on && m.state.status != .Paused { return "Container ${m.c.id} is not paused" }
+    if m.pid == 0 || m.ended is .Some(_) { return "Container ${m.c.id} is not running" }
+    let group = sandbox.cgroup(m.p, m.c.id) ?? ""
+    if group == "" { return "pausing needs systemd's user session, which isn't running" }
+    if (try core.put("$group/cgroup.freeze", if on { "1" } else { "0" })) is .Err(e) { return e.why.clone() }
+    m.state.status = if on { .Paused } else { .Running }
+    m.save()
+    ""
+}
+
+fn Monitor.take_signals(mut m: Monitor) needs { core.Host } {
+    while true {
+        let n = core.next_signal(m.signals)
+        if n == 0 { break }
+        if n != 17 { m.leaving = true }
+    }
+    let status = core.CInt { value: 0 }
+    while true {
+        let pid = core.Sys.waitpid(-1, mut status, 1) ?? 0
+        if pid <= 0 { return }
+        if pid == m.pid { m.ended = .Some(core.exit_code(status.value)) }
+        if pid == m.forwarder {
+            m.forwarder = 0
+            // The ports are still open, so connections wait for the next one.
+            if m.ended is .None && m.forwarded < 10 { let _ = try m.forward() }
+        }
+        if pid == m.check.pid { m.end_check(core.exit_code(status.value)) }
+    }
+}
+
+fn Monitor.forget_clients(mut m: Monitor) needs { core.Sys } {
+    let i: u64 = 0
+    while i < m.clients.len() {
+        if m.clients[i].gone {
+            core.close(m.clients[i].fd)
+            // `docker run -i` that is killed is the end of the command's input too. A terminal's can come back.
+            if m.clients[i].first && !m.c.tty {
+                m.typed_all = true
+                m.feed()
+            }
+            let _ = try m.clients.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// After process 1 ended: takes its last words, clears up and records the exit. Returns how long it ran, in ns.
+fn Monitor.finish_run(mut m: Monitor) -> u64 needs { core.Host } {
+    // Everyone who could write is dead, so this ends, even if a client is far behind.
+    while m.output >= 0 && m.read_output('o') { }
+    while m.errors >= 0 && m.read_output('e') { }
+    for fd in [m.output, m.errors, m.input] { if fd >= 0 { core.close(fd) } }
+    m.output = -1
+    m.errors = -1
+    m.input = -1
+    m.drop_check()
+    m.names.close()
+    m.let_go()
+    if m.forwarder > 0 {
+        let _ = try core.Sys.kill(m.forwarder, 9)
+        let _ = try core.wait_for(m.forwarder)
+        m.forwarder = 0
+    }
+    let oom = sandbox.finish(m.p, m.c) ?? false
+    net.detach(m.p, m.c, m.state.endpoints)
+    let ran = now() - m.state.started
+    m.state = core.State {
+        status: .Exited, exit_code: if m.ended is .Some(code) { code } else { 137 }, oom_killed: oom, started: m.state.started, finished: now(),
+        restarts: m.state.restarts, stop_requested: m.stopping, probes: m.state.probes.clone(),
+    }
+    m.pid = 0
+    m.kill_at = 0
+    // Nobody should take it for ended when it will be back.
+    if m.wants_restart() { m.state.status = .Restarting }
+    m.save()
+    ran
+}
+
+fn Monitor.wants_restart(m: Monitor) -> bool {
+    if m.stopping || m.leaving { return false }
+    match m.c.restart.policy {
+        .No => false,
+        .Always | .UnlessStopped => true,
+        .OnFailure => m.state.exit_code != 0 && (m.c.restart.max_retries == 0 || m.state.restarts < m.c.restart.max_retries),
+    }
+}
+
+/// Waits before a restart, still answering. False if someone asked it to stop meanwhile.
+fn Monitor.rest(mut m: Monitor, delay: u64) -> bool needs { core.Host } {
+    let end = std.sys.Clock.now() + delay * 1000000
+    while !m.stopping && !m.leaving {
+        let at = std.sys.Clock.now()
+        if at >= end { return true }
+        m.turn(((end - at) / 1000000 + 1).to_i64())
+    }
+    m.state.status = .Exited
+    m.state.stop_requested = m.stopping
+    m.save()
+    false
+}
+
+/// The first start failed: records why, or removes the container if that is what `--rm` asked for.
+fn Monitor.give_up(mut m: Monitor, e: core.Failed) needs { core.Host } {
+    for fd in [m.output, m.errors, m.input] { if fd >= 0 { core.close(fd) } }
+    m.state.status = .Created
+    m.state.error = e.why.clone()
+    m.state.exit_code = e.code.to_i32()
+    m.save()
+    note_exit(m.lock, m.state.exit_code)
+    // The starter holds the container's lock and waits for this.
+    if m.c.auto_remove { let _ = try destroy(m.p, m.c, true) }
+}
+
+/// The end. The record and the lock go first, so that a client that reads slowly keeps nobody else waiting.
+fn Monitor.leave(mut m: Monitor) needs { core.Host } {
+    m.save()
+    let code = m.state.exit_code
+    note_exit(m.lock, code)
+    if m.c.auto_remove {
+        let held = core.lock_container(m.p, m.c.id) ?? -1
+        let _ = try destroy(m.p, m.c, true)
+        if held >= 0 { core.close(held) }
+    }
+    for l in m.ports { core.close(l.fd) }
+    core.close(m.door)
+    core.close(m.lock)
+    m.door = -1
+    for c in mut m.clients { c.tell('x', [(code & 255).to_u8()]) }
+    while true {
+        m.forget_clients()
+        let fds: Vec<core.PollFd> = [core.watch(c.fd, core.POLLOUT) for c in m.clients if c.out.len() > 0]
+        if fds.len() == 0 { return }
+        core.wait_any(mut fds, -1)
+        for c in mut m.clients { if !c.out.flush(c.fd) { c.gone = true } }
+    }
+}
+
+fn Monitor.save(mut m: Monitor) needs { core.Host } { m.unsaved = (try core.save_state(m.p, m.c.id, m.state)) is .Err(_) }
+
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() }
+
+/// `attach.sock` in the container's folder. Its full path is longer than a socket address holds, hence the way around.
+fn door_address(folder: i32) -> (core.SockAddr, u32) {
+    let path = "/proc/self/fd/$folder/attach.sock"
+    let address = core.SockAddr { bytes: [0; 128] }
+    address.bytes[0] = 1
+    for i in 0..path.len() { address.bytes[i + 2] = path.byte(i) }
+    (address, (path.len() + 3).to_u32())
+}
+
+fn open_door(dir: str) -> i32 needs { core.Host } fails { core.Failed } {
+    let folder = core.open_path(dir, core.O_PATH)?
+    defer core.close(folder)
+    let (address, len) = door_address(folder)
+    // AF_UNIX; SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = core.raise(core.ok(try core.Sys.socket(1, 0x80801, 0), "socket")?)?
+    let _ = core.ok(try core.Sys.bind(fd, address, len), "open attach.sock")?
+    let _ = core.ok(try core.Sys.listen(fd, 64), "open attach.sock")?
+    fd
+}

@@ -1,0 +1,33 @@
+namespace tmpl
+
+priv const DATA: str = "{\"Name\":\"/web\",\"State\":{\"Running\":true,\"ExitCode\":0,\"Health\":null},\"Config\":{\"Labels\":{\"b.c\":\"2\",\"a\":\"1\"},\"Cmd\":[\"x\",\"y z\"]},\"Ports\":{\"80/tcp\":[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"8080\"}],\"81/tcp\":null}}"
+
+priv fn go(template: str) -> str fails { core.Failed } {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("app", "shop")
+    render(template, std.json.Value.parse(DATA) ?? std.json.Value.Null, labels)?
+}
+
+test "templates print what Go prints" {
+    for (template, wanted) in [
+        ("{{.Name}} {{ .State.Running }}", "/web true"),
+        ("{{json .Config.Labels}}", "{\"b.c\":\"2\",\"a\":\"1\"}"),
+        ("{{.Config.Labels}} {{.Config.Cmd}}", "map[a:1 b.c:2] [x y z]"),
+        ("{{index .Config.Labels \"b.c\"}}|{{index .Config.Labels \"none\"}}|{{.Config.Labels.none}}", "2||<no value>"),
+        ("{{(index (index .Ports \"80/tcp\") 0).HostPort}}", "8080"),
+        ("{{range $$p, $$c := .Ports}}{{$$p}}={{range $$c}}{{.HostIp}}:{{.HostPort}}{{else}}-{{end}};{{end}}", "80/tcp=0.0.0.0:8080;81/tcp=-;"),
+        ("{{if .State.Health}}{{.State.Health.Status}}{{else if .State.Running}}up{{else}}down{{end}}", "up"),
+        ("{{with .Config}}{{len .Cmd}} {{$$.Name}}{{end}}", "2 /web"),
+        ("{{range $$i, $$e := .Config.Cmd}}{{if $$i}}, {{end}}{{$$e | upper | printf \"%q\"}}{{end}}", "\"X\", \"Y Z\""),
+        ("a {{- /* note */ -}} b {{- .Name -}} c", "ab/webc"),
+        ("{{if and .State.Running (eq .State.ExitCode 0)}}ok{{end}}{{join .Config.Cmd \",\"}}", "okx,y z"),
+        ("{{.Label \"app\"}} {{$$x := .Name}}{{slice $$x 1}} {{printf \"%-5s|\" \"ab\"}}", "shop web ab   |"),
+        ("{{json .State.Health}} {{not .State.Running}}", "null false"),
+    ] { assert go(template)? == wanted }
+}
+
+test "mistakes in a template are errors" {
+    for template in ["{{.Nmae}}", "{{.State.Health.Status}}", "{{if .Name}}", "{{end}}", "{{nothing .Name}}", "{{.Name", "{{range .Name}}{{end}}"] {
+        assert (try go(template)) is .Err(_)
+    }
+}

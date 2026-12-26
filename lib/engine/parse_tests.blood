@@ -1,0 +1,39 @@
+namespace engine
+
+priv fn show_ports(text: str) -> str {
+    let list = parse_ports(text) ?? return "bad"
+    std.text.join(["${p.host_ip}|${p.host_port}|${p.container_port}/${p.protocol}" for p in list], " ")
+}
+
+test "published ports" {
+    assert show_ports("127.0.0.1::5432") == "127.0.0.1|0|5432/tcp"
+    assert show_ports("8080:80/udp") == "|8080|80/udp"
+    assert show_ports("127.0.0.1:0:5432") == "127.0.0.1|0|5432/tcp"
+    assert show_ports("80") == "|0|80/tcp"
+    assert show_ports("[::1]:81:80") == "::1|81|80/tcp"
+    assert show_ports("8000-8001:80-81") == "|8000|80/tcp |8001|81/tcp"
+    for wrong in ["", "0", "a:80", "80-79", "1:2:3:4", "80/xyz", "70000", "1-3:80"] { assert show_ports(wrong) == "bad" }
+}
+
+test "sizes, times and CPUs" {
+    assert core.parse_bytes("1.5g")? == 1610612736 && core.parse_bytes("64MB")? == 67108864 && core.parse_bytes("12")? == 12 && core.parse_bytes("1kib")? == 1024
+    assert core.parse_duration("1m30s")? == 90000000000 && core.parse_duration("500ms")? == 500000000 && core.parse_duration("1.5h")? == 5400000000000 && core.parse_duration("0")? == 0
+    assert parse_cpus("0.5")? == 500000000
+    for wrong in ["10", "s", "5x", ""] { assert (try core.parse_duration(wrong)) is .Err(_) }
+    for wrong in ["", "g", "5x"] { assert (try core.parse_bytes(wrong)) is .Err(_) }
+}
+
+test "volumes and mounts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let named = parse_volume("data:/var/x:ro,nocopy", "/here")?
+        assert named.kind is .Volume && named.source == "data" && named.target == "/var/x" && named.read_only && named.no_copy
+        let relative = parse_volume("./:/x", "/usr/bin")?
+        assert relative.kind is .Bind && relative.source == "/usr/bin" && !relative.read_only
+        assert parse_volume("/x", "/")?.source == ""
+        let bind = parse_mount("type=bind,src=/usr,dst=/x,readonly", "/")?
+        assert bind.kind is .Bind && bind.read_only && bind.source == "/usr"
+        assert parse_mount("type=tmpfs,target=/t,tmpfs-size=1m,tmpfs-mode=1777", "/")?.options == "size=1048576,mode=1777"
+        for wrong in ["", "a:b", "a:/", "a:/x:bogus", ":/x"] { assert (try parse_volume(wrong, "/")) is .Err(_) }
+        assert (try parse_mount("type=bind,src=/no/such/place,dst=/x", "/")) is .Err(_)
+    }
+}

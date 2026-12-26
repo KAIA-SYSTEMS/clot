@@ -1,0 +1,157 @@
+/// Go templates over JSON, as `docker inspect --format` and `docker ps --format` take them.
+namespace tmpl
+
+/// `labels` answers `.Label "name"`, which rows of a list have beside their fields.
+pub fn render(template: str, data: std.json.Value, labels: Map<str, str> = Map.new()) -> str fails { core.Failed } {
+    let r = Run { labels: labels.clone(), names: ["$"], values: [data.clone()] }
+    r.all(parse(template)?, data)?
+    r.out
+}
+
+/// Variables are found from the end, so an inner one hides an outer one.
+priv struct Run { labels: Map<str, str>, names: Vec<str>, values: Vec<std.json.Value>, out: str = "" }
+
+fn wrong(why: str) -> core.Failed { core.Failed { why: "template parsing error: template: :1: executing \"\" $why" } }
+
+priv fn Run.all(mut r: Run, nodes: Vec<Node>, dot: std.json.Value) fails { core.Failed } {
+    let depth = r.names.len()
+    for n in nodes { r.one(n, dot)? }
+    r.forget(depth)
+}
+
+priv fn Run.forget(mut r: Run, depth: u64) {
+    r.names.truncate(depth)
+    r.values.truncate(depth)
+}
+
+priv fn Run.set(mut r: Run, name: str, value: std.json.Value) {
+    if name == "" { return }
+    r.names.push(name.clone())
+    r.values.push(value.clone())
+}
+
+priv fn Run.one(mut r: Run, n: Node, dot: std.json.Value) fails { core.Failed } {
+    match n {
+        .Text { text } => r.out.push(text),
+        .Print { value } => r.out.push(show(r.eval(value, dot)?)),
+        .Set { name, value } => { let v = r.eval(value, dot)?; r.set(name, v) },
+        .If { value, then, otherwise } => r.all(if truth(r.eval(value, dot)?) { then } else { otherwise }, dot)?,
+        .With { name, value, then, otherwise } => {
+            let v = r.eval(value, dot)?
+            if !truth(v) { return r.all(otherwise, dot)? }
+            let depth = r.names.len()
+            r.set(name, v)
+            r.all(then, v)?
+            r.forget(depth)
+        },
+        .Range { key, name, over, then, otherwise } => {
+            let list = members(r.eval(over, dot)?)?
+            if list.len() == 0 { return r.all(otherwise, dot)? }
+            for m in list {
+                let depth = r.names.len()
+                r.set(key, m.key)
+                r.set(name, m.value)
+                r.all(then, m.value)?
+                r.forget(depth)
+            }
+        },
+    }
+}
+
+priv struct Member { key: std.json.Value, value: std.json.Value }
+
+/// Go walks a map in the order of its keys.
+priv fn members(v: std.json.Value) -> Vec<Member> fails { core.Failed } {
+    let out: Vec<Member> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(Member { key: std.json.Value.from_u64(i), value: items.get(i).clone() }) } },
+        .Object { .. } => { for k in keys(v) { out.push(Member { key: .Str { value: k.clone() }, value: v.get(k) ?? std.json.Value.Null }) } },
+        .Null => (),
+        _ => fail wrong("range can't iterate over ${show(v)}"),
+    }
+    out
+}
+
+fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out.sort()
+    out
+}
+
+priv fn Run.eval(r: Run, e: Expr, dot: std.json.Value) -> std.json.Value fails { core.Failed } {
+    match e {
+        .Dot => dot.clone(),
+        .Literal { value } => value.clone(),
+        .Variable { name } => {
+            for i in 0..r.names.len() {
+                let at = r.names.len() - 1 - i
+                if r.names[at] == name { return r.values[at].clone() }
+            }
+            fail wrong("undefined variable \"$name\"")
+        },
+        .Fields { of, names } => {
+            let v = r.eval(of[0], dot)?
+            for n in names { v = field(v, n)? }
+            v
+        },
+        .Call { name, args } => {
+            if name == "and" || name == "or" { return r.either(name == "or", args, dot)? }
+            let given: Vec<std.json.Value> = []
+            for a in args { given.push(r.eval(a, dot)?) }
+            if name == ".Label" { return .Str { value: r.labels.get(show(given.get(0) ?? std.json.Value.Null)) ?? "" } }
+            call(name, given)?
+        },
+    }
+}
+
+/// The first value that decides, or the last.
+priv fn Run.either(r: Run, wanted: bool, args: Vec<Expr>, dot: std.json.Value) -> std.json.Value fails { core.Failed } {
+    let v: std.json.Value = .Null
+    for a in args {
+        v = r.eval(a, dot)?
+        if truth(v) == wanted { return v }
+    }
+    v
+}
+
+/// In a record a wrong name is a mistake; in a map with the user's own keys it's just not there. Records have capital letters.
+priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { core.Failed } {
+    if (try v.get(name)) is .Ok(found) { return found.clone() }
+    // The one field that Docker's JSON leaves out but its templates know.
+    if name == "Health" { return .Null }
+    if v is .Null { fail wrong("at <.$name>: nil pointer evaluating interface {}.$name") }
+    let all = keys(v)
+    if v is .Object { .. } && (all.len() == 0 || !capital(all[0]) || !capital(name)) { return .Null }
+    fail wrong("at <.$name>: map has no entry for key \"$name\"")
+}
+
+priv fn capital(name: str) -> bool { name != "" && name.byte(0) >= 'A' && name.byte(0) <= 'Z' && !name.contains("/") && !name.contains(".") }
+
+fn truth(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => value.text != "0",
+        _ => v.len() > 0,
+    }
+}
+
+/// How Go prints a value.
+fn show(v: std.json.Value) -> str {
+    match v {
+        .Null => "<no value>",
+        .Bool { value } => "$value",
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(show(items.get(i))) }
+            "[${std.text.join(parts, " ")}]"
+        },
+        .Object { .. } => {
+            let parts: Vec<str> = ["$k:${show(v.get(k) ?? std.json.Value.Null)}" for k in keys(v)]
+            "map[${std.text.join(parts, " ")}]"
+        },
+    }
+}

@@ -1,0 +1,57 @@
+namespace images
+
+/// One entry of a tar archive, with nothing filled in that the reader doesn't look at.
+priv fn entry(kind: u8, name: str, link: str, text: str) -> std.bytes.Bytes {
+    let head: [u8; 512] = [0; 512]
+    let put = [(0u64, name.clone()), (100, "0000755"), (108, "0000000"), (116, "0000000"), (136, "00000000001"), (157, link.clone()), (257, "ustar")]
+    for (at, value) in put { for i in 0..value.len() { head[at + i] = value.byte(i) } }
+    // The size in octal, eleven digits.
+    let n = text.len()
+    for i in 0..11 {
+        head[134 - i] = '0' + (n % 8).to_u8()
+        n /= 8
+    }
+    head[148] = '0'
+    head[156] = kind
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(head)
+    out.push_str(text)
+    while out.len() % 512 != 0 { out.push_byte(0) }
+    out
+}
+
+priv fn unpack_all(root: i32, entries: Vec<std.bytes.Bytes>) needs { core.Sys } fails { core.Failed } {
+    let u = Unpacker.new(root)
+    for e in entries { u.feed(e)? }
+    u.finish()?
+}
+
+test "a hostile layer writes nowhere but in its own folder" {
+    provide { std.sys.SystemFs, core.Sys } {
+        let top = "${std.sys.Fs.resolve("target")?}/test-unpack"
+        let _ = try std.sys.Fs.remove_tree(top)
+        core.make_dir("$top/victim")?
+        std.sys.Fs.write_atomic("$top/victim/kept", std.bytes.of_str("mine"))?
+        let evil: Vec<Vec<std.bytes.Bytes>> = [
+            [entry('2', "out", "$top/victim", ""), entry('0', "out/new", "", "x")],
+            [entry('2', "out", "../victim", ""), entry('0', "out/kept", "", "x")],
+            [entry('2', "out", "$top/victim", ""), entry('5', "out", "", ""), entry('0', "out/new", "", "x")],
+            [entry('2', "file", "$top/victim/kept", ""), entry('0', "file", "", "x")],
+            [entry('1', "hard", "$top/victim/kept", "")],
+            [entry('2', "out", "$top/victim", ""), entry('1', "hard", "out/kept", ""), entry('0', "hard", "", "x")],
+            [entry('0', "../victim/new", "", "x")],
+            [entry('0', "$top/victim/new", "", "x")],
+            [entry('2', "out", "$top/victim", ""), entry('0', "out/.wh.kept", "", "")],
+            [entry('2', "out", "$top/victim", ""), entry('0', "out/.wh..wh..opq", "", "")],
+            [entry('0', ".wh...", "", "")],
+        ]
+        for i in 0..evil.len() {
+            core.make_dir("$top/$i")?
+            let root = core.open_path("$top/$i", core.O_DIRECTORY)?
+            let _ = try unpack_all(root, evil[i].clone())
+            core.close(root)
+            assert std.sys.Fs.read_text("$top/victim/kept")? == "mine"
+            assert std.sys.Fs.list("$top/victim")?.len() == 1
+        }
+    }
+}

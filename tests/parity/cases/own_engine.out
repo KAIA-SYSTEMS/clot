@@ -1,0 +1,84 @@
+docker.io/library/alpine:3.22
+sha256:ID64
+$ docker system df --format {{.Type}}: {{.TotalCount}} {{.Active}} {{.Size}} {{.Reclaimable}}
+Images: 2 1 8.997MB 700kB (7%)
+Containers: 3 1 2MB 2MB (100%)
+Local Volumes: 3 2 4MB 0B (0%)
+Build Cache: 1 0 700kB 700kB (100%)
+code 0
+$ docker container prune
+WARNING! This will remove all stopped containers.
+Are you sure you want to continue? [y/N] Nothing was removed
+code 1
+$ docker container prune -f --filter until=1h
+Total reclaimed space: 0B
+code 0
+$ docker container prune -f
+Deleted Containers:
+ID64
+ID64
+
+Total reclaimed space: 2MB
+code 0
+$ docker container prune -f
+Total reclaimed space: 0B
+code 0
+$ docker network prune -f
+Deleted Networks:
+lonely
+
+code 0
+$ docker volume prune -f
+Deleted Volumes:
+ID64
+
+Total reclaimed space: 1MB
+code 0
+$ docker volume prune -af
+Deleted Volumes:
+unused
+
+Total reclaimed space: 0B
+code 0
+$ docker image prune -f
+Total reclaimed space: 0B
+code 0
+$ docker image prune -af
+Deleted Images:
+untagged: built:latest
+deleted: sha256:ID64
+
+Total reclaimed space: 0B
+code 0
+$ docker builder prune -f
+Total reclaimed space: 1.2MB
+code 0
+docker.io/library/alpine:3.22
+$ docker system prune -af --volumes
+Deleted Images:
+untagged: alpine:3.22
+deleted: sha256:ID64
+
+Total reclaimed space: 8.3MB
+code 0
+$ docker volume ls -q
+kept
+code 0
+$ docker container prune --volumes
+unknown flag: --volumes
+code 1
+--- nothing that stays has the command line of who started it, and COPY from an image leaves no folder
+docker.io/library/alpine:3.22
+0
+hush
+docker-init
+0
+--- the engine dies, and the next command starts another
+docker.io/library/alpine:3.22
+1
+1
+1
+1
+1
+--- stderr
+--- exit 0

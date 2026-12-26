@@ -1,0 +1,163 @@
+/// The only place clot declares C functions. A negative result fails with errno.
+/// Add what you need to the matching group; never declare another extern service.
+namespace core
+
+@derive(Copy) @repr(C) pub struct SigSet { bits: [u64; 16] }
+/// `siginfo_t`, 128 bytes.
+@derive(Copy) @repr(C) pub struct SigInfo { signo: i32, errno: i32, code: i32, pad: i32, rest: [u64; 14] }
+/// `struct signalfd_siginfo`, 128 bytes.
+@derive(Copy) @repr(C) pub struct SignalFdInfo { signo: u32, errno: i32, code: i32, pid: u32, uid: u32, fd: i32, rest: [u8; 104] }
+@derive(Copy) @repr(C) pub struct CInt { value: i32 }
+@derive(Copy) @repr(C) pub struct Pair { a: i32, b: i32 }
+@derive(Copy) @repr(C) pub struct PollFd { fd: i32, events: i16, revents: i16 }
+@derive(Copy) @repr(C) pub struct Winsize { rows: u16, cols: u16, xpixel: u16, ypixel: u16 }
+@derive(Copy) @repr(C) pub struct Rlimit { soft: u64, hard: u64 }
+/// `struct ifreq` as the flag ioctls read it, 40 bytes.
+@derive(Copy) @repr(C) pub struct IfReq { name: [u8; 16], flags: i16, rest: [u8; 22] }
+/// Any `struct sockaddr`, already laid out in bytes; pass its real length beside it.
+@derive(Copy) @repr(C) pub struct SockAddr { bytes: [u8; 128] }
+
+/// `struct clone_args`. `exit_signal` stays 0 with CLONE_PARENT.
+@derive(Copy) @repr(C) pub struct CloneArgs {
+    flags: u64, pidfd: u64 = 0, child_tid: u64 = 0, parent_tid: u64 = 0, exit_signal: u64 = 0, stack: u64 = 0
+    stack_size: u64 = 0, tls: u64 = 0, set_tid: u64 = 0, set_tid_size: u64 = 0, cgroup: u64 = 0
+}
+/// `struct open_how`.
+@derive(Copy) @repr(C) pub struct OpenRules { flags: u64, mode: u64 = 0, resolve: u64 = 0 }
+/// `struct mount_attr`.
+@derive(Copy) @repr(C) pub struct MountAttr { set: u64, clear: u64 = 0, propagation: u64 = 0, userns: u64 = 0 }
+/// `struct statx`: head[5] and head[6] are the owner and group.
+@derive(Copy) @repr(C) pub struct Statx {
+    head: [u32; 7], mode: u16, pad: u16, inode: u64, size: u64, rest: [u64; 8], changed: i64, changed_ns: u32, end: [u32; 33],
+}
+/// Two `struct timespec`: last access and last change.
+@derive(Copy) @repr(C) pub struct Times { read_s: i64, read_ns: i64, changed_s: i64, changed_ns: i64 }
+/// One instruction of a seccomp filter.
+@derive(Copy) @repr(C) pub struct Bpf { code: u16, yes: u8 = 0, no: u8 = 0, k: u32 }
+/// `struct sock_fprog`; `at` is the address of the first instruction.
+@derive(Copy) @repr(C) pub struct BpfProgram { len: u64, at: u64 }
+
+/// `struct termios` as the kernel has it, 36 bytes.
+@derive(Copy) @repr(C) pub struct Termios { input: u32, output: u32, control: u32, local: u32, line: u8, chars: [u8; 19] }
+
+pub extern service Sys {
+    // Processes
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    /// `fork` with namespaces and a cgroup chosen up front. Pass 435 and 88.
+    fn clone3(nr: i64, ...args: CloneArgs, size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn exit_now(code: i32) = "_exit"
+    fn waitpid(pid: i32, mut status: CInt, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn getpid() -> i32 = "getpid"
+    fn getppid() -> i32 = "getppid"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn pidfd_send_signal(nr: i64, ...fd: i64, signal: i64, info: u64, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn pidfd_open(nr: i64, ...pid: i64, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
+    /// Pass 317, 1 (SECCOMP_SET_MODE_FILTER) and 0.
+    fn seccomp(nr: i64, ...op: u64, flags: u64, program: BpfProgram) -> i64 fails { std.os.Errno } = "syscall"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn setrlimit(resource: i32, limit: Rlimit) -> i32 fails { std.os.Errno } = "setrlimit"
+
+    // Users
+    fn getuid() -> u32 = "getuid"
+    fn getgid() -> u32 = "getgid"
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid"
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid"
+    fn setgroups(count: u64, @ptr groups: [u32]) -> i32 fails { std.os.Errno } = "setgroups"
+
+    // Namespaces and mounts
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
+    fn sethostname(name: [u8]) -> i32 fails { std.os.Errno } = "sethostname"
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount"
+    fn umount2(target: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2"
+    fn pivot_root(nr: i64, ...new_root: std.ffi.CStr, put_old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall"
+    /// 428; the descriptor is a copy of the mount at `path`, attached nowhere yet.
+    fn open_tree(nr: i64, ...dir: i64, path: std.ffi.CStr, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
+    /// 429
+    fn move_mount(nr: i64, ...from: i64, from_path: std.ffi.CStr, to: i64, to_path: std.ffi.CStr, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
+    /// 442, size 32
+    fn mount_setattr(nr: i64, ...dir: i64, path: std.ffi.CStr, flags: u64, attr: MountAttr, size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir"
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir"
+
+    // Signals
+    fn sigprocmask(how: i32, set: SigSet, mut old: SigSet) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn sigwaitinfo(set: SigSet, mut info: SigInfo) -> i32 fails { std.os.Errno } = "sigwaitinfo"
+    /// `handler` 0 is the default action, 1 ignores the signal.
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn signalfd(fd: i32, set: SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+
+    // Files
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    /// 437, size 24
+    fn openat2(nr: i64, ...dir: i64, path: std.ffi.CStr, rules: OpenRules, size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn openat(dir: i32, path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    fn unlinkat(dir: i32, name: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn linkat(from: i32, old: std.ffi.CStr, to: i32, name: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn mknodat(dir: i32, name: std.ffi.CStr, mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknodat"
+    fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn futimens(fd: i32, times: Times) -> i32 fails { std.os.Errno } = "futimens"
+    fn utimensat(dir: i32, name: std.ffi.CStr, times: Times, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn fsetxattr(fd: i32, name: std.ffi.CStr, value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "fsetxattr"
+    fn statx(dir: i32, name: std.ffi.CStr, flags: i32, mask: u32, mut into: Statx) -> i32 fails { std.os.Errno } = "statx"
+    fn copy_file_range(from: i32, from_at: u64, to: i32, to_at: u64, size: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range"
+    fn sendfile(to: i32, from: i32, at: u64, size: u64) -> i64 fails { std.os.Errno } = "sendfile"
+    fn flistxattr(fd: i32, mut names: [u8]) -> i64 fails { std.os.Errno } = "flistxattr"
+    fn fgetxattr(fd: i32, name: std.ffi.CStr, mut value: [u8]) -> i64 fails { std.os.Errno } = "fgetxattr"
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
+    fn mkdirat(dir: i32, path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn fcntl(fd: i32, op: i32, ...value: i64) -> i32 fails { std.os.Errno } = "fcntl"
+    fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn pwrite(fd: i32, data: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn close(fd: i32) -> i32 = "close"
+    fn close_range(nr: i64, ...first: u64, last: u64, flags: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn dup2(fd: i32, target: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn pipe2(mut ends: Pair, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn mknod(path: std.ffi.CStr, mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknod"
+    fn symlink(target: std.ffi.CStr, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
+    fn symlinkat(target: std.ffi.CStr, dir: i32, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown"
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown"
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn flock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
+
+    // Memory whose address C keeps
+    fn mmap(at: u64, len: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn copy_bpf(to: u64, @ptr from: [Bpf], bytes: u64) -> u64 = "memcpy"
+
+    // Waiting and terminals
+    fn poll(@ptr mut fds: [PollFd], count: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn ioctl_int(fd: i32, op: u64, ...value: i64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_out(fd: i32, op: u64, ...mut value: CInt) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_winsize(fd: i32, op: u64, ...mut size: Winsize) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_termios(fd: i32, op: u64, ...mut t: Termios) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_ifreq(fd: i32, op: u64, ...mut req: IfReq) -> i32 fails { std.os.Errno } = "ioctl"
+
+    // Sockets
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn socketpair(domain: i32, kind: i32, protocol: i32, mut ends: Pair) -> i32 fails { std.os.Errno } = "socketpair"
+    fn bind(fd: i32, address: SockAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept4(fd: i32, mut address: SockAddr, mut len: CInt, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn connect(fd: i32, address: SockAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn setsockopt(fd: i32, level: i32, name: i32, value: CInt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    /// `struct timeval` is two 64-bit numbers, like Rlimit.
+    fn setsockopt_time(fd: i32, level: i32, name: i32, value: Rlimit, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    fn getsockname(fd: i32, mut address: SockAddr, mut len: CInt) -> i32 fails { std.os.Errno } = "getsockname"
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(fd: i32, mut data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn sendto(fd: i32, data: [u8], flags: i32, to: SockAddr, len: u32) -> i64 fails { std.os.Errno } = "sendto"
+    fn recvfrom(fd: i32, mut data: [u8], flags: i32, mut from: SockAddr, mut len: CInt) -> i64 fails { std.os.Errno } = "recvfrom"
+}

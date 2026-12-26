@@ -1,0 +1,53 @@
+/// Pseudo-terminals, and the caller's own terminal.
+namespace monitor
+
+/// A new pseudo-terminal in the container's own /dev/pts, so that programs in there find it by name:
+/// the side the monitor keeps, and the side the container gets. `pid` is any process of the container.
+fn open_terminal(pid: i32, size: core.Winsize) -> core.Pair needs { core.Host } fails { core.Failed } {
+    let root = core.open_path("/proc/$pid/root", core.O_PATH | core.O_DIRECTORY)?
+    // O_RDWR | O_NOCTTY. The container may have put anything there, but no link of it leads out.
+    let opened = try core.open_in(root, "/dev/pts/ptmx", 0x102)
+    core.close(root)
+    let master = core.raise(core.ok(opened, "open a terminal")?)?
+    let number = core.CInt { value: 0 }
+    // TIOCSPTLCK with 0 unlocks it. TIOCGPTPEER opens the other side without a path.
+    let _ = core.ok(try core.Sys.ioctl_out(master, 0x40045431, mut number), "unlock the terminal")?
+    let slave = core.raise(core.ok(try core.Sys.ioctl_int(master, 0x5441, 0x80102), "open a terminal")?)?
+    resize(master, size)
+    core.Pair { a: master, b: slave }
+}
+
+fn resize(master: i32, given: core.Winsize) needs { core.Sys } {
+    let size = given
+    // TIOCSWINSZ. 0 rows means the caller has no terminal to copy the size from.
+    if size.rows > 0 { let _ = try core.Sys.ioctl_winsize(master, 0x5414, mut size) }
+}
+
+/// Size of the caller's terminal, or zeros.
+fn window() -> core.Winsize needs { core.Sys } {
+    let size = core.Winsize { rows: 0, cols: 0, xpixel: 0, ypixel: 0 }
+    for fd in [1i32, 0, 2] { if (try core.Sys.ioctl_winsize(fd, 0x5413, mut size)) is .Ok(_) { break } }
+    size
+}
+
+/// Stops the caller's terminal from echoing and interpreting keys, and returns how it was. None if stdin isn't one.
+fn make_raw() -> Option<core.Termios> needs { core.Sys } {
+    let old = core.Termios { input: 0, output: 0, control: 0, local: 0, line: 0, chars: [0; 19] }
+    // TCGETS
+    if (try core.Sys.ioctl_termios(0, 0x5401, mut old)) is .Err(_) { return .None }
+    let raw = old
+    // What cfmakeraw does.
+    raw.input &= ~0x5EBu32
+    raw.output &= ~1u32
+    raw.local &= ~0x804Bu32
+    raw.control = raw.control & ~0x130u32 | 0x30
+    let _ = try core.Sys.ioctl_termios(0, 0x5402, mut raw)
+    .Some(old)
+}
+
+fn restore(old: Option<core.Termios>) needs { core.Sys } {
+    if old is .Some(t) {
+        let back = t
+        let _ = try core.Sys.ioctl_termios(0, 0x5402, mut back)
+    }
+}

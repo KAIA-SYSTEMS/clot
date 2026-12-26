@@ -1,0 +1,418 @@
+/// Commands that only read. They don't join the engine's namespaces, so they work, and stay quick, without a holder.
+namespace clot
+
+fn views(p: core.Paths, words: Vec<str>) -> Option<u8> needs { images.Host } fails { core.Failed, Usage } {
+    let args = words.slice(1, words.len())
+    let code: u8 = match words[0] {
+        "ps" | "ls" | "list" => ps(p, read_flags("ps", args, "a,all f,filter= format= n,last= l,latest no-trunc q,quiet s,size")?)?,
+        "logs" => logs(p, read_flags("logs", args, "details f,follow since= n,tail= t,timestamps until=")?)?,
+        "inspect" => inspect(p, read_flags("inspect", args, "f,format= s,size type=")?)?,
+        "port" => port(p, read_flags("port", args, "")?)?,
+        "top" => top(p, read_flags("top", args, "", false)?)?,
+        "stats" => stats(p, read_flags("stats", args, "a,all format= no-stream no-trunc")?)?,
+        "diff" => diff(p, read_flags("diff", args, "")?)?,
+        "version" | "-v" | "--version" => version(words[0], read_flags("version", args, "f,format=")?)?,
+        "info" => info(p, read_flags("info", args, "f,format=")?)?,
+        _ => return .None,
+    }
+    .Some(code)
+}
+
+fn help() -> u8 needs { std.sys.Stdio } {
+    say("Usage:  docker COMMAND\n\nContainers:  run create start stop restart kill rm exec attach wait pause unpause rename cp ps logs inspect port top stats diff\nImages:      build pull tag images rmi save load image\nOther:       network volume system compose info version\n\nThis is clot, which runs containers without a daemon or root.")
+    0
+}
+
+/// In the order of the alphabet, which is how Docker prints them as JSON.
+@derive(std.Json) priv struct ContainerRow {
+    Command: str
+    CreatedAt: str
+    ID: str
+    Image: str
+    Labels: str
+    LocalVolumes: str
+    Mounts: str
+    Names: str
+    Networks: str
+    Platform: Option<str> = .None
+    Ports: str
+    RunningFor: str
+    Size: str
+    State: str
+    Status: str
+}
+
+/// Turns a record into the fields a template sees.
+fn fields<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(std.json.encode(x)) ?? .Null }
+
+fn titles(items: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (field, title) in items { out.insert(field.clone(), title.clone()) }
+    out
+}
+
+fn labels_text(labels: Map<str, str>) -> str {
+    let out: Vec<str> = ["$k=$v" for (k, v) in labels.entries()]
+    out.sort()
+    std.text.join(out, ",")
+}
+
+priv fn ps(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let filters = g.all("filter")
+    check_filters(filters, "id name label status health network volume publish expose ancestor exited before since")?
+    let limit: u64 = if g.on("latest") { 1 } else if g.has("last") { number(g, "last")? } else { 0 }
+    // Asking for a state means all containers are looked at.
+    let all = g.on("all") || limit > 0 || filter_values(filters, "status").len() > 0 || filter_values(filters, "exited").len() > 0
+    let rows: Vec<Row> = []
+    let found = core.containers(p)
+    for i in 0..found.len() {
+        let c = found[found.len() - 1 - i].clone()
+        let s = monitor.state(p, c.id) ?? continue
+        if limit > 0 && rows.len() == limit { break }
+        if !all && !is_up(s) { continue }
+        if !fits(p, c, s, filters)? { continue }
+        if g.on("quiet") { say(if g.on("no-trunc") { c.id.clone() } else { core.short(c.id) }); rows.push(Row { view: .Null }); continue }
+        rows.push(Row { view: fields(container_row(c, s, !g.on("no-trunc"))), labels: c.labels.clone() })
+    }
+    if g.on("quiet") { return 0 }
+    show_rows(rows, g.last("format"), "{{.ID}}\t{{.Image}}\t{{.Command}}\t{{.RunningFor}}\t{{.Status}}\t{{.Ports}}\t{{.Names}}${if g.on("size") { "\t{{.Size}}" } else { "" }}", titles([
+        ("ID", "CONTAINER ID"), ("Image", "IMAGE"), ("Command", "COMMAND"), ("RunningFor", "CREATED"), ("CreatedAt", "CREATED AT"), ("Status", "STATUS"), ("State", "STATE"),
+        ("Ports", "PORTS"), ("Names", "NAMES"), ("Size", "SIZE"), ("Labels", "LABELS"), ("Mounts", "MOUNTS"), ("LocalVolumes", "LOCAL VOLUMES"), ("Networks", "NETWORKS"),
+    ]))?
+    0
+}
+
+fn is_up(s: core.State) -> bool { s.status is .Running || s.status is .Paused || s.status is .Restarting }
+
+fn container_row(c: core.Container, s: core.State, short: bool) -> ContainerRow needs { std.sys.Clock } {
+    let words = c.entrypoint.clone()
+    for a in c.cmd { words.push(a.clone()) }
+    // Docker quotes arguments with a space in them, but not the program.
+    for i in 1..words.len() { if words[i].contains(" ") { words[i] = "'${words[i]}'" } }
+    let command = std.text.join(words, " ")
+    let mounts: Vec<str> = [if short { cut(m.source, 15) } else { m.source.clone() } for m in c.mounts if m.source != ""]
+    let networks: Vec<str> = if c.network_mode == "bridge" { [a.network.clone() for a in c.networks] } else if c.network_mode == "host" || c.network_mode == "none" { [c.network_mode.clone()] } else { [] }
+    let volumes: Vec<core.Mount> = [m.clone() for m in c.mounts if m.kind is .Volume]
+    ContainerRow {
+        Command: in_quotes(if short { cut(command, 20) } else { command }), CreatedAt: local_time(c.created), ID: if short { core.short(c.id) } else { c.id.clone() },
+        Image: c.image.clone(), Labels: labels_text(c.labels), LocalVolumes: "${volumes.len()}", Mounts: std.text.join(mounts, ","), Names: c.name.clone(),
+        Networks: std.text.join(networks, ","), Ports: ports_text(c, s), RunningFor: ago(c.created), Size: "0B", State: tmpl.status_word(s.status), Status: status_text(s),
+    }
+}
+
+/// "Up 5 minutes (healthy)", "Exited (0) 2 hours ago".
+fn status_text(s: core.State) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_u64()
+    let up = "Up ${rough(if now > s.started { now - s.started } else { 0 })}"
+    match s.status {
+        .Created => "Created",
+        .Dead => "Dead",
+        .Exited => "Exited (${s.exit_code}) ${ago(s.finished)}",
+        .Restarting => "Restarting (${s.exit_code}) ${ago(s.finished)}",
+        .Paused => "$up (Paused)",
+        .Running => match s.health {
+            .None => up,
+            .Starting => "$up (health: starting)",
+            _ => "$up (${tmpl.health_word(s.health)})",
+        },
+    }
+}
+
+/// "443/tcp, 0.0.0.0:80->80/tcp, 0.0.0.0:8080->81/tcp". Neighbours become a range: first those not published, then those that
+/// keep their number, then the rest.
+fn ports_text(c: core.Container, s: core.State) -> str {
+    if !is_up(s) { return "" }
+    let all = tmpl.both_families(s.ports)
+    let hidden: Vec<core.Port> = []
+    for e in c.exposed {
+        let port = core.Port { container_port: std.text.parse_u64(e.split("/")[0]) ?? 0, protocol: e.split("/").get(1) ?? "tcp" }
+        let published = false
+        for b in all { if b.container_port == port.container_port && b.protocol == port.protocol { published = true } }
+        if !published { hidden.push(port) }
+    }
+    hidden.sort_by({ (a: core.Port, b: core.Port) -> Ordering => a.container_port.cmp(b.container_port) })
+    let ranges: Vec<Range> = []
+    for port in hidden { add_port(mut ranges, "", port) }
+    let moved: Vec<str> = []
+    for b in all {
+        if b.host_port == b.container_port { add_port(mut ranges, "${address(b)}:", b) } else { moved.push("${address_text(b)}->${b.container_port}/${b.protocol}") }
+    }
+    let out: Vec<str> = []
+    for r in ranges {
+        let ports = if r.first == r.last { "${r.first}" } else { "${r.first}-${r.last}" }
+        out.push("${if r.host == "" { "" } else { "${r.host}$ports->" }}$ports/${r.protocol}")
+    }
+    for m in moved { out.push(m.clone()) }
+    std.text.join(out, ", ")
+}
+
+priv struct Range { host: str, protocol: str, first: u64, last: u64 }
+
+priv fn add_port(mut ranges: Vec<Range>, host: str, b: core.Port) {
+    for r in mut ranges {
+        if r.host == host && r.protocol == b.protocol && r.last + 1 == b.container_port { r.last = b.container_port; return }
+    }
+    ranges.push(Range { host: host.clone(), protocol: b.protocol.clone(), first: b.container_port, last: b.container_port })
+}
+
+priv fn address(b: core.Port) -> str { if b.host_ip.contains(":") { "[${b.host_ip}]" } else { b.host_ip.clone() } }
+priv fn address_text(b: core.Port) -> str { "${address(b)}:${b.host_port}" }
+
+priv fn fits(p: core.Paths, c: core.Container, s: core.State, filters: Vec<str>) -> bool needs { images.Host } fails { core.Failed } {
+    if !labels_fit(filters, c.labels) { return false }
+    let kinds: Set<str> = Set.new()
+    for f in filters { let _ = kinds.insert(f.split("=")[0].clone()) }
+    for kind in kinds.items_view() {
+        if kind == "label" { continue }
+        let any = false
+        for v in filter_values(filters, kind) { if fits_one(p, c, s, kind, v)? { any = true } }
+        if !any { return false }
+    }
+    true
+}
+
+priv fn fits_one(p: core.Paths, c: core.Container, s: core.State, kind: str, v: str) -> bool needs { images.Host } fails { core.Failed } {
+    match kind {
+        "id" => c.id.starts_with(v),
+        "name" => name_fits(v, c.name),
+        "status" => tmpl.status_word(s.status) == v,
+        "health" => tmpl.health_word(s.health) == v,
+        "exited" => s.status is .Exited && "${s.exit_code}" == v,
+        "network" => {
+            let id = (try { net.find(p, v)?.name.clone() } catch { _ => v.clone() })
+            for a in c.networks { if a.network == id { return true } }
+            c.network_mode == v
+        },
+        "volume" => { for m in c.mounts { if m.source == v || m.target == v { return true } }; false },
+        "publish" => { for b in s.ports { if v == "${b.container_port}" || v == "${b.container_port}/${b.protocol}" { return true } }; false },
+        "expose" => { for e in c.exposed { if e == v || e == "$v/tcp" { return true } }; false },
+        "ancestor" => c.image == v || c.image == "$v:latest" || (v.len() >= 12 && c.image_id.contains(v)),
+        "before" => c.created < core.find_container(p, v)?.created,
+        _ => c.created > core.find_container(p, v)?.created,
+    }
+}
+
+priv fn logs(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let tail = g.last("tail")
+    let count: i64 = if tail == "" || tail == "all" { -1 } else { std.text.parse_i64(tail) ?? -1 }
+    let c = core.find_container(p, g.words[0])?
+    monitor.logs(p, c, monitor.LogOptions { follow: g.on("follow"), tail: count, since: moment(g.last("since"))?, until: moment(g.last("until"))?, timestamps: g.on("timestamps") })?
+    0
+}
+
+/// A date, seconds since 1970, or how long ago ("10m").
+fn moment(text: str) -> u64 needs { std.sys.Clock } fails { Usage } {
+    if text == "" { return 0 }
+    if (try core.parse_duration(text)) is .Ok(ns) { return std.sys.Clock.wall().ns.to_u64() - ns }
+    if (try std.num.parse_f64(text)) is .Ok(seconds) { return (seconds * 1000000000.0).to_u64() }
+    let day = if text.contains("T") { text.clone() } else { "${text}T00:00:00" }
+    let tail = day[10..day.len()].clone()
+    let full = if day.ends_with("Z") || tail.contains("+") || tail.contains("-") { day } else { "${day}Z" }
+    let t = std.time.parse_rfc3339(full) ?? fail Usage { why: "invalid value for \"since\" or \"until\": failed to parse \"$text\" as a time" }
+    t.ns.to_u64()
+}
+
+priv fn inspect(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let kind = g.last("type")
+    show_objects(p, g, if kind == "" { "container image network volume" } else { kind })?
+}
+
+/// Prints each word's record, looked for among the `kinds` in that order.
+fn show_objects(p: core.Paths, g: Given, kinds: str) -> u8 needs { images.Host } fails { Usage } {
+    let found: Vec<std.json.Value> = []
+    let missing: Vec<str> = []
+    for name in g.words {
+        let hit: Option<std.json.Value> = .None
+        for kind in kinds.split(" ") { if hit is .None { hit = (try describe(p, kind, name)).ok() } }
+        match hit { .Some(v) => found.push(v), .None => missing.push(name.clone()) }
+    }
+    let format = g.last("format")
+    if format == "" || format == "json" {
+        let text = "[${std.text.join([v.encode() for v in found], ",")}]"
+        say(if format == "json" { text } else { std.json.format_pretty_with(text, std.json.PrettyOptions { indent: 4 }) ?? text })
+    } else {
+        for v in found { say(fill(format, Row { view: v.clone() })?) }
+        if found.len() == 0 { say("") }
+    }
+    let single = !kinds.contains(" ")
+    for name in missing { std.sys.Stdio.eprintln(if single { "Error response from daemon: ${not_found(kinds, name)}" } else { "error: no such object: $name" }) }
+    if missing.len() == 0 { 0 } else { 1 }
+}
+
+priv fn not_found(kind: str, name: str) -> str {
+    match kind { "volume" => "get $name: no such volume", "network" => "network $name not found", "image" => "No such image: $name", _ => "No such container: $name" }
+}
+
+priv fn describe(p: core.Paths, kind: str, name: str) -> std.json.Value needs { images.Host } fails { core.Failed } {
+    match kind {
+        "container" => { let c = core.find_container(p, name)?; tmpl.container(p, c, monitor.state(p, c.id)?)? },
+        "volume" => tmpl.volume(p, core.load_volume(p, name)?)?,
+        "image" => tmpl.image(images.inspect(p, name)?)?,
+        _ => {
+            if name == "host" || name == "none" { return tmpl.network(core.Network { id: "", name: name.clone(), created: 0, driver: if name == "host" { "host" } else { "null" }, subnet: "", gateway: "" }, [], [])? }
+            let n = net.find(p, name)?
+            let members: Vec<core.Container> = [c.clone() for c in core.containers(p) if core.alive(p, c.id)]
+            tmpl.network(n, members, [monitor.state(p, c.id) ?? core.State {} for c in members])?
+        },
+    }
+}
+
+/// "5432/tcp -> 127.0.0.1:49153", or only the right side when a port is asked for.
+priv fn port(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let c = core.find_container(p, g.words[0])?
+    let ports = tmpl.both_families(monitor.state(p, c.id)?.ports)
+    if g.words.len() == 1 {
+        for b in ports { say("${b.container_port}/${b.protocol} -> ${address_text(b)}") }
+        return 0
+    }
+    let wanted = if g.words[1].contains("/") { g.words[1].clone() } else { "${g.words[1]}/tcp" }
+    let hits: Vec<str> = [address_text(b) for b in ports if wanted == "${b.container_port}/${b.protocol}"]
+    if hits.len() == 0 { fail Usage { why: "no public port '${g.words[1]}' published for ${g.words[0]}" } }
+    for h in hits { say(h) }
+    0
+}
+
+/// As Go writes a string.
+priv fn in_quotes(text: str) -> str {
+    let out = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+    "\"$out\""
+}
+
+/// The processes in the container's cgroup, as the host's `ps` shows them.
+priv fn top(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let c = core.find_container(p, g.words[0])?
+    if !core.alive(p, c.id) { fail core.Failed { why: "container ${c.id} is not running" } }
+    let folder = sandbox.cgroup(p, c.id)?
+    let pids = (std.sys.Fs.read_text("$folder/cgroup.procs") ?? "").lines()
+    if pids.len() == 0 { pids = ["${monitor.state(p, c.id)?.pid}"] }
+    let options: Vec<str> = if g.words.len() > 1 { g.words.slice(1, g.words.len()) } else { ["-o", "user=UID", "-o", "pid,ppid,c,stime", "-o", "tty=TTY", "-o", "time,cmd"] }
+    let cmd = std.sys.command("ps")
+    for o in options { std.sys.arg(mut cmd, o) }
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, std.text.join(pids, ","))
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => fail core.Failed { why: "ps doesn't take these options" } }
+    say(std.text.strip_suffix(out.stdout, "\n") ?? out.stdout.clone())
+    0
+}
+
+@derive(std.Json) priv struct StatsRow { BlockIO: str, CPUPerc: str, Container: str, ID: str, MemPerc: str, MemUsage: str, Name: str, NetIO: str, PIDs: str }
+
+priv fn stats(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let chosen: Vec<core.Container> = if g.words.len() > 0 { [core.find_container(p, w)? for w in g.words] } else { [c.clone() for c in core.containers(p) if core.alive(p, c.id)] }
+    let first = !g.on("no-stream")
+    loop {
+        let before: Vec<u64> = [cpu_time(p, c.id) for c in chosen]
+        let from = std.sys.Clock.now()
+        core.sleep_ms(1000)
+        let spent = (std.sys.Clock.now() - from).to_f64() / 1000.0
+        let rows: Vec<Row> = []
+        for i in 0..chosen.len() {
+            let c = chosen[i].clone()
+            let folder = sandbox.cgroup(p, c.id)?
+            let used = std.text.parse_u64((std.sys.Fs.read_text("$folder/memory.current") ?? "0").trim()) ?? 0
+            let limit = std.text.parse_u64((std.sys.Fs.read_text("$folder/memory.max") ?? "").trim()) ?? host_memory()
+            let cpu = (cpu_time(p, c.id) - before[i]).to_f64() / spent * 100.0
+            let share = if limit == 0 { 0.0 } else { used.to_f64() * 100.0 / limit.to_f64() }
+            rows.push(Row { view: fields(StatsRow {
+                BlockIO: "--", CPUPerc: "${hundredths(cpu)}%", Container: core.short(c.id), ID: core.short(c.id), MemPerc: "${hundredths(share)}%", MemUsage: "${binary_size(used)} / ${binary_size(limit)}",
+                Name: c.name.clone(), NetIO: "--", PIDs: (std.sys.Fs.read_text("$folder/pids.current") ?? "0").trim().clone(),
+            }) })
+        }
+        if first && is_terminal(1) { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("\x1b[2J\x1b[H")) }
+        show_rows(rows, g.last("format"), "{{.ID}}\t{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.PIDs}}", titles([
+            ("ID", "CONTAINER ID"), ("Container", "CONTAINER"), ("Name", "NAME"), ("CPUPerc", "CPU %"), ("MemUsage", "MEM USAGE / LIMIT"), ("MemPerc", "MEM %"), ("NetIO", "NET I/O"), ("BlockIO", "BLOCK I/O"), ("PIDs", "PIDS"),
+        ]))?
+        if g.on("no-stream") { return 0 }
+    }
+}
+
+/// Microseconds.
+priv fn cpu_time(p: core.Paths, id: str) -> u64 needs { images.Host } {
+    let folder = sandbox.cgroup(p, id) ?? return 0
+    let line = (std.sys.Fs.read_text("$folder/cpu.stat") ?? "").lines().get(0) ?? return 0
+    std.text.parse_u64(std.text.strip_prefix(line, "usage_usec ") ?? "") ?? 0
+}
+
+priv fn host_memory() -> u64 needs { std.sys.Fs } {
+    let line = (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines().get(0) ?? return 0
+    for word in line.split(" ") { return (std.text.parse_u64(word) ?? continue) * 1024 }
+    0
+}
+
+priv fn hundredths(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}
+
+priv fn binary_size(bytes: u64) -> str {
+    let units: Vec<str> = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 4 { value = value / 1024.0; unit += 1 }
+    "${hundredths(value)}${units[unit]}"
+}
+
+/// What the container changed: its own layer against the image's.
+priv fn diff(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    let c = core.find_container(p, g.words[0])?
+    sandbox.enter(p)?
+    let layers: Vec<str> = ["${p.images()}/layers/$part" for part in c.root.split(":")]
+    let mounts: Vec<str> = ["/etc/resolv.conf", "/etc/hostname", "/etc/hosts", "/dev", "/proc", "/sys"]
+    for m in c.mounts { mounts.push(m.target.clone()) }
+    changes("${p.container(c.id)}/upper", layers, "", mounts)
+    0
+}
+
+/// Files made only to mount something on them don't count.
+priv fn changes(upper: str, layers: Vec<str>, at: str, mounts: Vec<str>) needs { images.Host } {
+    for e in (std.sys.Fs.list("$upper$at") ?? []) {
+        let path = "$at/${e.name}"
+        if mounts.contains(path) { continue }
+        let there = false
+        for l in layers { if (try std.sys.Fs.read_link("$l$path")) is .Ok(_) || (std.sys.Fs.exists("$l$path") ?? false) { there = true } }
+        let folder = core.open_path("$upper$at", core.O_PATH) ?? continue
+        let what = try core.info(folder, e.name)
+        core.close(folder)
+        if what is .Ok(i) {
+            // Overlay writes a removed file as a device.
+            say("${if i.kind == .Other { "D" } else if there { "C" } else { "A" }} $path")
+            if i.kind == .Folder { changes(upper, layers, path, mounts) }
+        }
+    }
+}
+
+const VERSION: str = "0.1.0"
+
+@derive(std.Json) priv struct VersionView { Version: str, ApiVersion: str, Os: str, Arch: str }
+@derive(std.Json) priv struct Versions { Client: VersionView, Server: VersionView }
+
+priv fn version(word: str, g: Given) -> u8 needs { std.sys.Stdio } fails { Usage } {
+    if word != "version" { say("clot version $VERSION, answering for docker"); return 0 }
+    let v = VersionView { Version: VERSION, ApiVersion: "1.52", Os: "linux", Arch: if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" } }
+    let both = Versions { Client: v.clone(), Server: v }
+    if g.last("format") == "" { say("clot $VERSION (no daemon: client and engine are one program)"); return 0 }
+    say(if g.last("format") == "json" { std.json.encode(both) } else { fill(g.last("format"), Row { view: fields(both) })? })
+    0
+}
+
+@derive(std.Json) priv struct InfoView { ServerVersion: str, Driver: str, CgroupVersion: str, CgroupDriver: str, DockerRootDir: str, Containers: u64, ContainersRunning: u64, Images: u64, OSType: str, Architecture: str, NCPU: u64, MemTotal: u64, SecurityOptions: Vec<str> }
+
+priv fn info(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let all = core.containers(p)
+    let running: u64 = 0
+    for c in all { if core.alive(p, c.id) { running += 1 } }
+    let cpus = (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").split("processor\t").len() - 1
+    let v = InfoView {
+        ServerVersion: VERSION, Driver: "overlayfs", CgroupVersion: "2", CgroupDriver: "systemd", DockerRootDir: p.root.clone(), Containers: all.len(), ContainersRunning: running,
+        Images: images.list(p)?.len(), OSType: "linux", Architecture: if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" }, NCPU: cpus, MemTotal: host_memory(), SecurityOptions: ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
+    }
+    if g.last("format") == "json" { say(std.json.encode(v)); return 0 }
+    if g.last("format") != "" { say(fill(g.last("format"), Row { view: fields(v) })?); return 0 }
+    say("clot $VERSION\n Containers: ${v.Containers} (${v.ContainersRunning} running)\n Images: ${v.Images}\n Storage: ${v.DockerRootDir}, overlayfs\n Cgroups: v2, systemd\n CPUs: ${v.NCPU}\n Memory: ${binary_size(v.MemTotal)}")
+    0
+}

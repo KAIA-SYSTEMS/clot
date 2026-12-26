@@ -1,0 +1,160 @@
+/// `${VARIABLE}` in Compose files, and .env files.
+namespace compose
+
+/// What `.env` says. The caller's own environment wins over it.
+struct Vars { file: Map<str, str> = Map.new(), missing: Vec<str> = [] }
+
+fn Vars.get(v: Vars, name: str) -> Option<str> needs { std.sys.Env } {
+    let own = std.sys.Env.var(name) ?? return v.file.lookup(name)
+    .Some(own)
+}
+
+/// Fills in the variables of every text below `n`. `path` is for messages: "services.web.image".
+fn Vars.fill(mut v: Vars, n: Node, path: str) -> Node needs { std.sys.Env } fails { core.Failed } {
+    match n {
+        .Nothing => .Nothing,
+        .Text { text } => .Text { text: v.expand(text, path)? },
+        .List { items } => {
+            let out: Vec<Node> = []
+            for i in items { out.push(v.fill(i, "$path.[]")?) }
+            .List { items: out }
+        },
+        .Table { names, values } => {
+            let out: Vec<Node> = []
+            for i in 0..names.len() { out.push(v.fill(values[i], if path == "" { names[i].clone() } else { "$path.${names[i]}" })?) }
+            .Table { names: names.clone(), values: out }
+        },
+    }
+}
+
+/// `$X`, `${X}`, `${X:-default}`, `${X:?message}`, `${X:+other}`, and `$$` for a dollar. Without the colon only an unset variable
+/// counts, with it an empty one too. An empty `path` is a .env file, where a lone dollar is just that.
+fn Vars.expand(mut v: Vars, text: str, path: str) -> str needs { std.sys.Env } fails { core.Failed } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let dollar = text.find_from("$$", at) ?? text.len()
+        out.push(text[at..dollar])
+        if dollar == text.len() { break }
+        at = dollar + 1
+        let next = if at < text.len() { text.byte(at) } else { ' ' }
+        if next == '$' && path != "" { out.push("$$"); at += 1; continue }
+        if next == '{' {
+            let end = closing(text, at) ?? fail bad_format(text, path)
+            out.push(v.choose(text[at + 1..end], text, path)?)
+            at = end + 1
+            continue
+        }
+        let end = word_end(text, at)
+        if end == at || std.text.is_ascii_digit(next) {
+            if path != "" { fail bad_format(text, path) }
+            out.push("$$")
+            continue
+        }
+        out.push(v.value(text[at..end].clone()))
+        at = end
+    }
+    out
+}
+
+priv fn bad_format(text: str, path: str) -> core.Failed {
+    core.Failed { why: "invalid interpolation format for $path.\nYou may need to escape any $$ with another $$.\n$text" }
+}
+
+/// The brace that closes the one at `open`.
+priv fn closing(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in open..text.len() {
+        if text.byte(i) == '{' { depth += 1 }
+        if text.byte(i) == '}' { depth -= 1 }
+        if depth == 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn word_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') { end += 1 }
+    end
+}
+
+priv fn Vars.value(mut v: Vars, name: str) -> str needs { std.sys.Env } {
+    if v.get(name) is .Some(found) { return found }
+    if !v.missing.contains(name) { v.missing.push(name.clone()) }
+    ""
+}
+
+/// What stands between the braces.
+priv fn Vars.choose(mut v: Vars, inside: str, whole: str, path: str) -> str needs { std.sys.Env } fails { core.Failed } {
+    let end = word_end(inside, 0)
+    if end == 0 { fail bad_format(whole, path) }
+    let name = inside[0..end].clone()
+    if end == inside.len() { return v.value(name) }
+    let colon = inside.byte(end) == ':'
+    let sign = if colon { end + 1 } else { end }
+    if sign == inside.len() { fail bad_format(whole, path) }
+    let rest = inside[sign + 1..inside.len()].clone()
+    let found = v.get(name)
+    let there = found is .Some(_) && !(colon && (found ?? "") == "")
+    match inside.byte(sign) {
+        '-' => if there { found ?? "" } else { v.expand(rest, path)? },
+        '+' => if there { v.expand(rest, path)? } else { "" },
+        '?' => {
+            if there { return found ?? "" }
+            fail core.Failed { why: "error while interpolating $path: required variable $name is missing a value: ${v.expand(rest, path)?}" }
+        },
+        _ => fail bad_format(whole, path),
+    }
+}
+
+/// Adds the lines of a .env file. `NAME` alone takes the caller's value. Quotes keep spaces, '#' and, single ones, dollars.
+fn Vars.read_env(mut v: Vars, text: str) -> Vec<(str, str)> needs { std.sys.Env } fails { core.Failed } {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = text[at..end].trim().clone()
+        let start = at
+        at = end + 1
+        if line == "" || line.starts_with("#") { continue }
+        line = (std.text.strip_prefix(line, "export ") ?? line).trim().clone()
+        let equals = line.find("=") ?? line.len()
+        let name = line[0..equals].trim().clone()
+        if equals == line.len() {
+            if v.get(name) is .Some(own) { out.push((name, own)) }
+            continue
+        }
+        let raw = line[equals + 1..line.len()].trim().clone()
+        if raw.starts_with("\"") || raw.starts_with("'") {
+            // The value may go on over several lines.
+            let open = text.find_from("=", start) ?? start
+            while text.byte(open) != raw.byte(0) { open += 1 }
+            let close = quote_end(text, open) ?? fail core.Failed { why: "unterminated quoted value $raw" }
+            let inside = text[open + 1..close].clone()
+            at = (text.find_from("\n", close) ?? text.len()) + 1
+            let value = if raw.starts_with("'") { inside } else { v.expand(unescape(inside), "")? }
+            v.file.insert(name.clone(), value.clone())
+            out.push((name, value))
+            continue
+        }
+        let note = raw.find(" #") ?? raw.len()
+        let value = v.expand(if raw.starts_with("#") { "" } else { raw[0..note].trim() }, "")?
+        v.file.insert(name.clone(), value.clone())
+        out.push((name, value))
+    }
+    out
+}
+
+priv fn quote_end(text: str, open: u64) -> Option<u64> {
+    let at = open + 1
+    while at < text.len() {
+        if text.byte(at) == '\\' && text.byte(open) == '"' { at += 2; continue }
+        if text.byte(at) == text.byte(open) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn unescape(text: str) -> str {
+    text.replace("\\\\", "\x01").replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace("\\\"", "\"").replace("\x01", "\\")
+}

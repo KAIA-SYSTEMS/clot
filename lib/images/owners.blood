@@ -1,0 +1,37 @@
+/// Layers for containers with `keep_id`, in which root and another user have changed places. The kernel can show a folder with
+/// other owners, but only root of the whole computer may ask for that. So those containers get a copy of each layer, made
+/// once; where the disk can share blocks between files, as btrfs and XFS do, it takes hardly any room.
+namespace images
+
+/// `core.Container.root` for a container in which `keep` is the caller.
+pub fn root_for(p: core.Paths, image: Image, keep: Option<core.Owner>) -> str needs { Host } fails { core.Failed } {
+    let o = keep ?? return image.root.clone()
+    if (o.uid == 0 && o.gid == 0) || image.layers.len() == 0 { return image.root.clone() }
+    let sides: Vec<core.Side> = []
+    let made: Vec<str> = []
+    for diff in image.layers {
+        let dir = "${layer_dir(p, diff)}.${o.uid}.${o.gid}"
+        if is_whole(dir) || made.contains(dir) { continue }
+        let side = core.split()?
+        if side.pid == 0 { side.finish(try change_owners(p, layer_dir(p, diff), dir, o)) }
+        sides.push(side)
+        made.push(dir)
+    }
+    let done = [try s.result() for s in sides]
+    for d in done { if d is .Err(e) { fail e.clone() } }
+    flush_later(p, made)
+    std.text.join([part.replace("/fs", ".${o.uid}.${o.gid}/fs") for part in image.root.split(":")], ":")
+}
+
+priv fn change_owners(p: core.Paths, from: str, dir: str, o: core.Owner) needs { core.Host } fails { core.Failed } {
+    core.Sys.umask(0)
+    let tmp = "${p.images()}/tmp/${core.new_id()?}"
+    core.make_dir(tmp)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    core.copy_tree(core.open_path(from, core.O_DIRECTORY)?, "fs", core.open_path(tmp, core.O_DIRECTORY)?, "fs", core.CopyRules { swap: .Some(o) })?
+    try { std.sys.Fs.write_atomic("$tmp/unsafe", std.bytes.of_str(boot_id()))? } catch { _ => fail core.Failed { why: "cannot write in $tmp" } }
+    // One from before a power cut.
+    if !is_whole(dir) { let _ = try std.sys.Fs.rename(dir, "$tmp/old") }
+    // It fails when someone else was faster, with the same content.
+    if (try std.sys.Fs.rename(tmp, dir)) is .Err(_) && !is_whole(dir) { fail core.Failed { why: "cannot store a layer; is the disk full?" } }
+}

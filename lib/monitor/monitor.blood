@@ -1,0 +1,252 @@
+/// Everything another package asks of a running container. Requests go to its monitor over attach.sock, which is the
+/// parent of process 1, so a signal can never reach a stranger that inherited the number.
+namespace monitor
+
+/// Starts the container's monitor in the background and returns when its command is running, or fails
+/// with the reason it couldn't. The caller must already have called `sandbox.enter` and holds the container's lock.
+pub fn launch(p: core.Paths, c: core.Container) needs { core.Host } fails { core.Failed } { start(p, c, -1)? }
+
+/// Like `launch`, but the caller's stdio is connected before the command's first byte, so nothing is lost
+/// and binary data passes unchanged. `stdin` also connects input. Returns the exit code.
+/// `lock` is the container's: it's let go once the command runs or can't.
+pub fn run(p: core.Paths, c: core.Container, stdin: bool, sig_proxy: bool, lock: i32) -> i32 needs { core.Host } fails { core.Failed } {
+    let mine = try start_connected(p, c)
+    core.close(lock)
+    let mine = mine?
+    defer core.close(mine)
+    follow(p, c.id, mine, c.tty, stdin, sig_proxy)?
+}
+
+/// Returns our end of the connection.
+priv fn start_connected(p: core.Paths, c: core.Container) -> i32 needs { core.Host } fails { core.Failed } {
+    let ends = core.Pair { a: 0, b: 0 }
+    // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+    let _ = core.ok(try core.Sys.socketpair(1, 0x80001, 0, mut ends), "socketpair")?
+    let mine = core.raise(ends.a)?
+    let theirs = core.raise(ends.b)?
+    let launched = try start(p, c, theirs)
+    core.close(theirs)
+    if launched is .Err(_) { core.close(mine) }
+    launched?
+    mine
+}
+
+priv fn start(p: core.Paths, c: core.Container, first: i32) needs { core.Host } fails { core.Failed } {
+    let size = window()
+    let ready = core.pipe()?
+    let child = sandbox.fork(p)?
+    if child == 0 {
+        // Nothing else of the caller's stays open, its locks above all.
+        let _ = try core.Sys.dup2(ready.b, 3)
+        if first >= 0 { let _ = try core.Sys.dup2(first, 4) }
+        let _ = try core.Sys.close_range(436, if first >= 0 { 5 } else { 4 }, 0xFFFFFFFF, 0)
+        live(p, c, 3, if first >= 0 { 4 } else { -1 }, size)
+    }
+    core.close(ready.b)
+    let word = core.read_up_to(ready.a, 65536)?
+    core.close(ready.a)
+    if word == "ok" { return }
+    let _ = try core.wait_for(child)
+    let parts = word.split_once(" ") ?? fail core.Failed { why: "the container's monitor died while starting it", code: 125 }
+    fail core.Failed { why: parts.after.clone(), code: (std.text.parse_u64(parts.before) ?? 125).to_u8() }
+}
+
+/// Deletes a stopped container: its folder, name and, if asked, anonymous volumes. The monitor calls it itself
+/// for `auto_remove`; `engine.remove` calls it for `rm`. The caller holds the container's lock.
+pub fn destroy(p: core.Paths, c: core.Container, volumes: bool) needs { core.Host } fails { core.Failed } {
+    let _ = sandbox.finish(p, c)?
+    let dir = p.container(c.id)
+    // For `tidy`, should this be interrupted.
+    if volumes { let _ = try std.sys.Fs.write_atomic("$dir/volumes-too", std.bytes.of_str("")) }
+    // Out of sight in one step.
+    let hidden = "${p.root}/containers/.gone-${c.id}"
+    try { std.sys.Fs.rename(dir, hidden)? } catch { _ => fail core.Failed { why: "cannot remove $dir" } }
+    clear(p, hidden)?
+}
+
+/// Finishes what interrupted commands left: removals halfway, and containers that never got their `config.json`.
+/// Whoever still works on one holds its lock. Cheap enough for every `create`.
+pub fn tidy(p: core.Paths) needs { core.Host } {
+    for e in (std.sys.Fs.list("${p.root}/containers") ?? []) {
+        let dir = "${p.root}/containers/${e.name}"
+        if !e.name.starts_with(".gone-") && (std.sys.Fs.exists("$dir/config.json") ?? true) { continue }
+        if e.name.starts_with(".gone-") && !(std.sys.Fs.exists("$dir/lock") ?? true) { let _ = try clear(p, dir) }
+        let lock = core.open_path("$dir/lock", 0) ?? continue
+        // LOCK_EX | LOCK_NB. It may have become a container since the first look.
+        let free = (try core.Sys.flock(lock, 6)) is .Ok(_)
+        if free && (e.name.starts_with(".gone-") || !(std.sys.Fs.exists("$dir/config.json") ?? true)) { let _ = try clear(p, dir) }
+        core.close(lock)
+    }
+}
+
+/// `dir` is a container's folder that nobody finds any more. Its record goes last, with the folder.
+priv fn clear(p: core.Paths, dir: str) needs { core.Host } fails { core.Failed } {
+    // A build step that was killed leaves its cgroup, empty by now.
+    let group = sandbox.cgroup(p, dir[(dir.rfind("/") ?? 0) + 1..dir.len()]) ?? ""
+    if group != "" { let _ = core.remove_dir(group) }
+    if (try std.json.decode<core.Container>(std.sys.Fs.read_text("$dir/config.json") ?? "")) is .Ok(c) {
+        forget_name(p, c)?
+        if std.sys.Fs.exists("$dir/volumes-too") ?? false {
+            for m in c.mounts { if m.anonymous { let _ = try std.sys.Fs.remove_tree(p.volume(m.source)) } }
+        }
+    }
+    // `tidy` of another command may be at it as well.
+    for _ in 0..3 { if (try std.sys.Fs.remove_tree(dir)) is .Ok(_) || !(std.sys.Fs.exists(dir) ?? true) { return } }
+    fail core.Failed { why: "cannot remove $dir" }
+}
+
+priv fn forget_name(p: core.Paths, c: core.Container) needs { core.Host } fails { core.Failed } {
+    let lock = core.lock_names(p)?
+    defer core.close(lock)
+    let label = "${p.root}/names/${c.name}"
+    if (std.sys.Fs.read_text(label) ?? "").trim() == c.id { let _ = try std.sys.Fs.remove(label) }
+}
+
+/// True while the container runs, is paused, or is between two restarts.
+pub fn alive(p: core.Paths, id: str) -> bool needs { core.Host } { core.alive(p, id) }
+
+/// State as it really is: a record that says Running without a live monitor is returned as Exited, 137.
+pub fn state(p: core.Paths, id: str) -> core.State needs { core.Host } fails { core.Failed } {
+    // In this order: a monitor writes its last record before it lets go of the lock.
+    if alive(p, id) { return core.load_state(p, id)? }
+    let s = core.load_state(p, id)?
+    match s.status {
+        .Running | .Paused | .Restarting => core.State { status: .Exited, exit_code: 137, started: s.started, finished: last_saved(p, id), restarts: s.restarts },
+        _ => s,
+    }
+}
+
+/// The last sign of life of a monitor that died without a word.
+priv fn last_saved(p: core.Paths, id: str) -> u64 needs { core.Sys } {
+    let saved = core.info(-100, "${p.container(id)}/state.json") ?? return 0
+    (saved.changed * 1000000000 + saved.changed_ns).to_u64()
+}
+
+/// Connects the caller's terminal or pipes. `sig_proxy` passes signals on. Returns the exit code, or 0 after Ctrl-P Ctrl-Q.
+pub fn attach(p: core.Paths, c: core.Container, stdin: bool, sig_proxy: bool) -> i32 needs { core.Host } fails { core.Failed } {
+    if !alive(p, c.id) { fail core.Failed { why: "You cannot attach to a stopped container, start it first" } }
+    let door = knock(p, c.id)?
+    defer core.close(door)
+    say(door, 'a', [])?
+    follow(p, c.id, door, c.tty, stdin && c.stdin_open, sig_proxy)?
+}
+
+/// Waits until the container isn't running and returns its exit code, also when it's removed meanwhile.
+pub fn wait(p: core.Paths, id: str) -> i32 needs { core.Host } fails { core.Failed } {
+    // Never started: Docker answers at once too.
+    let lock = core.open_path("${p.container(id)}/monitor.lock", 0) ?? return core.load_state(p, id)?.exit_code
+    defer core.close(lock)
+    while (try core.Sys.flock(lock, 1)) is .Err(e) { if e.code != std.os.EINTR { fail core.Failed { why: "wait: ${e.message()}" } } }
+    // The monitor leaves the code in the file itself, which outlives the folder for whoever has it open.
+    let code = core.read_up_to(lock, 3)?
+    (std.text.parse_i64(code) ?? 137).to_i32()
+}
+
+/// Sends the stop signal, then SIGKILL after `timeout` seconds. Returns once the monitor has finished; with `--rm`,
+/// the container is gone by then. Don't hold the container's lock: the monitor needs it to remove the container.
+pub fn stop(p: core.Paths, c: core.Container, timeout: u64) needs { core.Host } fails { core.Failed } {
+    if !alive(p, c.id) { return }
+    let door = try { knock(p, c.id)? } catch { e => {
+        if alive(p, c.id) { fail e }
+        return
+    } }
+    defer core.close(door)
+    let seconds = std.num.min(timeout, 0xFFFFFFFF)
+    let request = std.bytes.Bytes.new()
+    request.push_byte(signal_number(c.stop_signal)?.to_u8())
+    request.push_u32_le(seconds.to_u32())
+    say(door, 's', request)?
+    // The monitor sends the SIGKILL. A process that sits in the kernel may not even die of that.
+    let end = std.sys.Clock.now() + (seconds + 30) * 1000000000
+    let seen = std.bytes.Bytes.new()
+    while !ended(seen) {
+        let at = std.sys.Clock.now()
+        if at >= end { fail core.Failed { why: "tried to kill container, but did not receive an exit event" } }
+        let fds: Vec<core.PollFd> = [core.watch(door, core.POLLIN)]
+        core.wait_any(mut fds, ((end - at) / 1000000 + 1).to_i64())
+        if fds[0].revents != 0 && core.take(door, mut seen) is .None { return }
+    }
+    let _ = wait(p, c.id)?
+}
+
+/// True once an exit message is among the answers.
+priv fn ended(data: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    while next_frame(data, at) is .Some(f) {
+        if f.kind == 'x' { return true }
+        at = f.to
+    }
+    false
+}
+
+/// `signal` is a name with or without SIG, or a number.
+pub fn kill(p: core.Paths, id: str, signal: str) needs { core.Host } fails { core.Failed } {
+    ask(p, id, 'k', [signal_number(signal)?.to_u8()])?
+}
+
+pub fn pause(p: core.Paths, id: str, paused: bool) needs { core.Host } fails { core.Failed } { ask(p, id, if paused { 'p' } else { 'u' }, [])? }
+
+/// Sends one request and waits for yes or no.
+fn ask(p: core.Paths, id: str, kind: u8, body: [u8]) needs { core.Host } fails { core.Failed } {
+    if !alive(p, id) { fail core.Failed { why: "container $id is not running" } }
+    let door = knock(p, id)?
+    defer core.close(door)
+    say(door, kind, body)?
+    let data = std.bytes.Bytes.new()
+    while true {
+        if next_frame(data, 0) is .Some(f) {
+            if f.kind != 'n' { return }
+            fail core.Failed { why: std.text.from_utf8_lossy(data.view_range(f.from, f.to)) }
+        }
+        // Gone without an answer: it ended meanwhile.
+        if core.take(door, mut data) is .None { return }
+    }
+}
+
+priv fn say(door: i32, kind: u8, body: [u8]) needs { core.Sys } fails { core.Failed } {
+    let q = core.Queue.new()
+    frame(mut q, kind, body)
+    let _ = core.ok(try core.write_all(door, q.data), "talk to the container's monitor")?
+}
+
+/// Connects to the monitor. One that has only just started opens its door a moment after it takes its lock.
+priv fn knock(p: core.Paths, id: str) -> i32 needs { core.Host } fails { core.Failed } {
+    for _ in 0..2000 {
+        if (try knock_once(p, id)) is .Ok(fd) { return fd }
+        if !alive(p, id) { break }
+        core.sleep_ms(5)
+    }
+    knock_once(p, id)?
+}
+
+priv fn knock_once(p: core.Paths, id: str) -> i32 needs { core.Host } fails { core.Failed } {
+    let folder = core.open_path(p.container(id), core.O_PATH)?
+    defer core.close(folder)
+    let (address, len) = door_address(folder)
+    let fd = core.raise(core.ok(try core.Sys.socket(1, 0x80001, 0), "socket")?)?
+    if (try core.Sys.connect(fd, address, len)) is .Err(e) {
+        core.close(fd)
+        fail core.Failed { why: "cannot reach the container's monitor: ${e.message()}" }
+    }
+    // Writing to a monitor that has just left must be an error, not a signal.
+    core.Sys.signal(13, 1)
+    fd
+}
+
+const SIGNALS: [str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD",
+    "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+]
+
+priv fn signal_number(given: str) -> i32 fails { core.Failed } {
+    if given == "" { return 15 }
+    let n = std.text.parse_u64(given) ?? 0
+    if n > 0 && n < 65 { return n.to_i32() }
+    let upper = std.text.ascii_upper_str(given)
+    let name = std.text.strip_prefix(upper, "SIG") ?? upper.clone()
+    for i in 0..SIGNALS.len() { if SIGNALS[i] == name { return (i + 1).to_i32() } }
+    // SIGRTMIN is 34 to every C library.
+    if name == "RTMIN" { return 34 }
+    if name.starts_with("RTMIN+") { return 34 + (std.text.parse_u64(name[6..name.len()]) ?? 0).to_i32() }
+    fail core.Failed { why: "invalid signal: $given" }
+}

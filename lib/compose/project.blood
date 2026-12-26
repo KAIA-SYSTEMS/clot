@@ -1,0 +1,280 @@
+/// Turns the merged tables into services that the engine can create.
+namespace compose
+
+/// Service settings that are read here, and ones that are taken but change nothing.
+priv const READ: str = "image build command entrypoint environment env_file ports expose volumes tmpfs networks network_mode healthcheck restart depends_on profiles deploy init security_opt stop_grace_period stop_signal cap_add cap_drop container_name read_only labels user working_dir hostname extra_hosts dns privileged tty stdin_open ulimits sysctls devices mem_limit cpus pids_limit shm_size scale platform pull_policy secrets"
+priv const IGNORED: str = "logging annotations develop attach mem_reservation memswap_limit mem_swappiness oom_score_adj oom_kill_disable cpu_shares cpu_quota cpu_period cpu_count cpu_percent blkio_config domainname dns_opt dns_search storage_opt"
+
+fn build_project(name: str, dir: str, files: Vec<str>, profiles: Vec<str>, mut vars: Vars, whole: Node, needs_env: bool) -> Project needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let project = Project { name: name.clone(), dir: dir.clone(), files: files.clone(), services: [] }
+    let networks = resources(whole, "networks", name)?
+    let volumes = resources(whole, "volumes", name)?
+    if !networks.any({ (n: Resource) -> bool => n.key == "default" }) { networks.push(Resource { key: "default", name: "${name}_default" }) }
+    let reader = Reader { project: name.clone(), dir: dir.clone(), needs_env, secrets: whole.get("secrets") ?? empty_table(), networks: networks.clone(), volumes: volumes.clone() }
+    for (key, table) in (whole.get("services") ?? Node.Nothing).entries() {
+        let s = reader.service(key, table, mut vars)?
+        s.active = s.profiles.len() == 0 || profiles.contains("*") || s.profiles.any({ (p: str) -> bool => profiles.contains(p) })
+        project.services.push(s)
+    }
+    let names: Vec<str> = [s.name.clone() for s in project.services]
+    for i in 0..project.services.len() {
+        let there: Vec<Dependency> = []
+        for d in project.services[i].depends_on {
+            if names.contains(d.service) { there.push(d.clone()); continue }
+            if d.required { fail core.Failed { why: "service \"${project.services[i].name}\" depends on undefined service \"${d.service}\": invalid compose project" } }
+        }
+        project.services[i].depends_on = there
+    }
+    project.networks = networks
+    project.volumes = volumes
+    let shown = empty_table()
+    shown.set("name", text_node(name))
+    for (key, value) in whole.entries() { if key != "name" && key != "version" && !key.starts_with("x-") { shown.set(key, value) } }
+    project.text = std.text.trim_start(shown.to_yaml(0)).clone()
+    project.missing = vars.missing.clone()
+    project
+}
+
+/// The top-level `networks` or `volumes`.
+priv fn resources(whole: Node, kind: str, project: str) -> Vec<Resource> fails { core.Failed } {
+    let out: Vec<Resource> = []
+    for (key, table) in (whole.get(kind) ?? Node.Nothing).entries() {
+        let driver = table.text_of("driver")
+        if driver != "" && driver != "bridge" && driver != "local" { fail core.Failed { why: "$kind.$key: driver $driver isn't supported by clot" } }
+        if kind == "volumes" && table.get("driver_opts") is .Some(_) { fail core.Failed { why: "volumes.$key: driver_opts isn't supported by clot" } }
+        let outside = table.get("external") ?? Node.Nothing
+        let external = table.is_on("external") || outside is .Table { .. }
+        let name = table.text_of("name")
+        if name == "" { name = outside.text_of("name") }
+        if name == "" { name = if external { key.clone() } else { "${project}_$key" } }
+        let ranges = (table.get("ipam") ?? Node.Nothing).list_of("config")
+        let subnet = if ranges.len() > 0 { ranges[0].text_of("subnet") } else { "" }
+        out.push(Resource { key: key.clone(), name, external, internal: table.is_on("internal"), subnet, labels: texts(table.get("labels") ?? Node.Nothing) })
+    }
+    out
+}
+
+/// A table's entries as text. A list of `a=b` works too.
+priv fn texts(n: Node) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, value) in n.entries() { out.insert(name.clone(), value.text()) }
+    if n is .List { .. } {
+        for i in n.items() {
+            let text = i.text()
+            let cut = text.find("=") ?? text.len()
+            out.insert(text[0..cut].clone(), if cut < text.len() { text[cut + 1..text.len()].clone() } else { "" })
+        }
+    }
+    out
+}
+
+priv struct Reader { project: str, dir: str, needs_env: bool, secrets: Node, networks: Vec<Resource>, volumes: Vec<Resource> }
+
+priv fn Reader.service(r: Reader, name: str, t: Node, mut vars: Vars) -> Service needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    for (key, _) in t.entries() {
+        if key.starts_with("x-") || READ.split(" ").contains(key) || IGNORED.split(" ").contains(key) { continue }
+        fail core.Failed { why: "services.$name: $key isn't supported by clot" }
+    }
+    let image = t.text_of("image")
+    let build: Option<images.BuildOptions> = if t.get("build") is .Some(b) { .Some(r.build(b, vars)?) } else { .None }
+    if image == "" && build is .None { fail core.Failed { why: "service \"$name\" has neither an image nor a build context specified: invalid compose project" } }
+    if image == "" { image = "${r.project}-$name" }
+    let platform = t.text_of("platform")
+    let own = if std.os.host_cpu() is .Aarch64 { "linux/arm64" } else { "linux/amd64" }
+    if platform != "" && platform != own { fail core.Failed { why: "services.$name: platform $platform isn't supported: this machine runs $own" } }
+
+    let limits = ((t.get("deploy") ?? Node.Nothing).get("resources") ?? Node.Nothing).get("limits") ?? Node.Nothing
+    let c = core.Container {
+        id: "", image_id: "", root: "", created: 0, name: t.text_of("container_name"), image, cmd: words_of(t, "command")?, entrypoint: words_of(t, "entrypoint")?,
+        env: r.environment(t, vars)?, cwd: t.text_of("working_dir"), user: t.text_of("user"), hostname: t.text_of("hostname"), labels: texts(t.get("labels") ?? Node.Nothing),
+        dns: t.texts_of("dns"), restart: engine.parse_restart(t.text_of("restart"))?, health: health_of(t.get("healthcheck") ?? Node.Nothing)?,
+        stop_signal: t.text_of("stop_signal"), tty: t.is_on("tty"), stdin_open: t.is_on("stdin_open"), init: t.is_on("init"), read_only: t.is_on("read_only"),
+        privileged: t.is_on("privileged"), cap_add: t.texts_of("cap_add"), cap_drop: t.texts_of("cap_drop"), security_opt: t.texts_of("security_opt"),
+        sysctls: texts(t.get("sysctls") ?? Node.Nothing), devices: t.texts_of("devices"),
+    }
+    for (host, ip) in (t.get("extra_hosts") ?? Node.Nothing).entries() { c.extra_hosts.push("$host:${ip.text()}") }
+    for (kind, value) in (t.get("ulimits") ?? Node.Nothing).entries() {
+        c.ulimits.push(if value is .Table { .. } { "$kind=${value.text_of("soft")}:${value.text_of("hard")}" } else { "$kind=${value.text()}" })
+    }
+    for p in t.list_of("expose") { for port in engine.parse_ports(p.text())? { c.exposed.push("${port.container_port}/${port.protocol}") } }
+    for p in t.list_of("ports") { c.ports.append_move(engine.parse_ports(port_text(p))?) }
+    for v in t.list_of("volumes") { c.mounts.push(r.mount(name, v)?) }
+    for f in t.list_of("tmpfs") {
+        let text = f.text()
+        let colon = text.find(":") ?? text.len()
+        c.mounts.push(core.Mount { kind: .Tmpfs, target: text[0..colon].clone(), options: if colon < text.len() { text[colon + 1..text.len()].clone() } else { "" } })
+    }
+    for s in t.list_of("secrets") { c.mounts.push(r.secret_file(name, s)?) }
+
+    let grace = t.text_of("stop_grace_period")
+    if grace != "" { c.stop_timeout = (core.parse_duration(grace)? + 999999999) / 1000000000 }
+    let memory = first_of(t.text_of("mem_limit"), limits.text_of("memory"))
+    if memory != "" { c.memory = core.parse_bytes(memory)? }
+    let cpus = first_of(t.text_of("cpus"), limits.text_of("cpus"))
+    if cpus != "" { c.nano_cpus = engine.parse_cpus(cpus)? }
+    let pids = first_of(t.text_of("pids_limit"), limits.text_of("pids"))
+    if pids != "" && !pids.starts_with("-") { c.pids_limit = count(name, "pids_limit", pids)? }
+    if t.text_of("shm_size") != "" { c.shm_size = core.parse_bytes(t.text_of("shm_size"))? }
+    r.join_networks(name, t, mut c)?
+
+    let replicas = first_of(t.text_of("scale"), (t.get("deploy") ?? Node.Nothing).text_of("replicas"))
+    Service {
+        name: name.clone(), draft: c, build, depends_on: dependencies(name, t)?, profiles: t.texts_of("profiles"),
+        scale: if replicas == "" { 1 } else { count(name, "scale", replicas)? }, pull_policy: t.text_of("pull_policy"),
+    }
+}
+
+priv fn first_of(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+
+priv fn count(service: str, key: str, text: str) -> u64 fails { core.Failed } {
+    std.text.parse_u64(text) ?? fail core.Failed { why: "services.$service.$key: \"$text\" isn't a number" }
+}
+
+/// A command as text is split into words; as a list it is taken as it is.
+priv fn words_of(t: Node, key: str) -> Vec<str> fails { core.Failed } {
+    let n = t.get(key) ?? return []
+    if n is .Text { text } { split_words(text)? } else { t.texts_of(key) }
+}
+
+/// `env_file` first, then `environment`. A name without a value takes the caller's, or .env's.
+priv fn Reader.environment(r: Reader, t: Node, vars: Vars) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let all: Map<str, str> = Map.new()
+    for f in t.list_of("env_file") {
+        let path = engine.absolute(if f is .Table { .. } { f.text_of("path") } else { f.text() }, r.dir)
+        if f.text_of("required") == "false" && !(std.sys.Fs.exists(path) ?? false) { continue }
+        if !r.needs_env && !(std.sys.Fs.exists(path) ?? false) { continue }
+        let text = std.sys.Fs.read_text(path) ?? fail core.Failed { why: "env file $path not found: stat $path: no such file or directory" }
+        // The file's own names are for this service only.
+        let own = vars.clone()
+        for (name, value) in own.read_env(text)? { all.insert(name.clone(), value.clone()) }
+    }
+    for (name, value) in (t.get("environment") ?? Node.Nothing).entries() {
+        if !(value is .Nothing) { all.insert(name.clone(), value.text()); continue }
+        if vars.get(name) is .Some(own) { all.insert(name.clone(), own) }
+    }
+    let out: Vec<str> = []
+    for (name, value) in all.entries() { out.push("$name=$value") }
+    out.sort()
+    out
+}
+
+fn port_text(p: Node) -> str {
+    if !(p is .Table { .. }) { return p.text() }
+    let ip = p.text_of("host_ip")
+    let host = if ip.contains(":") { "[$ip]" } else { ip }
+    let protocol = first_of(p.text_of("protocol"), "tcp")
+    "${if host == "" { "" } else { "$host:" }}${p.text_of("published")}${if host == "" && p.text_of("published") == "" { "" } else { ":" }}${p.text_of("target")}/$protocol"
+}
+
+priv fn health_of(t: Node) -> Option<core.Healthcheck> fails { core.Failed } {
+    if t is .Nothing { return .None }
+    if t.is_on("disable") { return .Some(core.Healthcheck { probe: ["NONE"] }) }
+    let check = t.get("test") ?? Node.Nothing
+    let h = core.Healthcheck { probe: if check is .Text { text } { ["CMD-SHELL", text.clone()] } else { t.texts_of("test") } }
+    if h.probe.len() == 1 && h.probe[0] != "NONE" { fail core.Failed { why: "healthcheck.test: ${h.probe[0]} needs a command" } }
+    if t.text_of("interval") != "" { h.interval = core.parse_duration(t.text_of("interval"))? }
+    if t.text_of("timeout") != "" { h.timeout = core.parse_duration(t.text_of("timeout"))? }
+    if t.text_of("start_period") != "" { h.start_period = core.parse_duration(t.text_of("start_period"))? }
+    if t.text_of("start_interval") != "" { h.start_interval = core.parse_duration(t.text_of("start_interval"))? }
+    if t.text_of("retries") != "" { h.retries = count("healthcheck", "retries", t.text_of("retries"))? }
+    .Some(h)
+}
+
+priv fn Reader.mount(r: Reader, service: str, v: Node) -> core.Mount needs { std.sys.Env } fails { core.Failed } {
+    let m = if v is .Table { .. } { r.long_mount(service, v)? } else { engine.parse_volume(v.text(), r.dir)? }
+    if !(m.kind is .Volume) || m.source == "" { return m }
+    for known in r.volumes { if known.key == m.source { m.source = known.name.clone(); return m } }
+    fail core.Failed { why: "service \"$service\" refers to undefined volume ${m.source}: invalid compose project" }
+}
+
+priv fn Reader.long_mount(r: Reader, service: str, v: Node) -> core.Mount needs { std.sys.Env } fails { core.Failed } {
+    let target = v.text_of("target")
+    if !target.starts_with("/") { fail core.Failed { why: "services.$service.volumes: the target must be an absolute path: \"$target\"" } }
+    let m = core.Mount { kind: .Volume, source: v.text_of("source"), target, read_only: v.is_on("read_only") }
+    match v.text_of("type") {
+        "volume" => m.no_copy = (v.get("volume") ?? Node.Nothing).is_on("nocopy"),
+        "bind" => {
+            m.kind = .Bind
+            m.source = engine.absolute(m.source, r.dir)
+            m.make_source = (v.get("bind") ?? Node.Nothing).text_of("create_host_path") != "false"
+        },
+        "tmpfs" => {
+            m.kind = .Tmpfs
+            let given = v.get("tmpfs") ?? Node.Nothing
+            let options: Vec<str> = []
+            if given.text_of("size") != "" { options.push("size=${core.parse_bytes(given.text_of("size"))?}") }
+            if given.text_of("mode") != "" { options.push("mode=${given.text_of("mode")}") }
+            m.options = std.text.join(options, ",")
+        },
+        _ => fail core.Failed { why: "services.$service.volumes: type \"${v.text_of("type")}\" isn't supported by clot" },
+    }
+    m
+}
+
+/// A secret kept in a file appears as /run/secrets/NAME.
+priv fn Reader.secret_file(r: Reader, service: str, s: Node) -> core.Mount needs { std.sys.Env } fails { core.Failed } {
+    let name = if s is .Table { .. } { s.text_of("source") } else { s.text() }
+    let known = r.secrets.get(name) ?? fail core.Failed { why: "service \"$service\" refers to undefined secret $name: invalid compose project" }
+    if known.text_of("file") == "" { fail core.Failed { why: "services.$service.secrets: clot gives containers only secrets kept in a file, and $name isn't" } }
+    let target = first_of(s.text_of("target"), name)
+    core.Mount { kind: .Bind, source: engine.absolute(known.text_of("file"), r.dir), target: if target.starts_with("/") { target } else { "/run/secrets/$target" }, read_only: true }
+}
+
+priv fn Reader.join_networks(r: Reader, service: str, t: Node, mut c: core.Container) fails { core.Failed } {
+    let mode = t.text_of("network_mode")
+    if mode != "" && mode != "bridge" { c.network_mode = mode; return }
+    if mode == "bridge" { c.networks = [core.Attachment { network: "bridge" }]; return }
+    let wanted = t.get("networks") ?? Node.Nothing
+    if wanted.entries().len() == 0 { wanted = empty_table(); wanted.set("default", .Nothing) }
+    for (key, options) in wanted.entries() {
+        let real = ""
+        for known in r.networks { if known.key == key { real = known.name.clone() } }
+        if real == "" { fail core.Failed { why: "service \"$service\" refers to undefined network $key: invalid compose project" } }
+        let aliases: Vec<str> = [service.clone()]
+        for a in options.texts_of("aliases") { if !aliases.contains(a) { aliases.push(a.clone()) } }
+        c.networks.push(core.Attachment { network: real, aliases, ip: options.text_of("ipv4_address") })
+    }
+}
+
+priv fn dependencies(service: str, t: Node) -> Vec<Dependency> fails { core.Failed } {
+    let out: Vec<Dependency> = []
+    // Sharing another service's network means starting after it.
+    let mode = t.text_of("network_mode")
+    if mode.starts_with("service:") { out.push(Dependency { service: mode[8..mode.len()].clone() }) }
+    for (name, options) in (t.get("depends_on") ?? Node.Nothing).entries() {
+        let condition: Condition = match options.text_of("condition") {
+            "" | "service_started" => .Started,
+            "service_healthy" => .Healthy,
+            "service_completed_successfully" => .Completed,
+            _ => fail core.Failed { why: "services.$service.depends_on.$name: unknown condition \"${options.text_of("condition")}\"" },
+        }
+        out.push(Dependency { service: name.clone(), condition, restart: options.is_on("restart"), required: options.text_of("required") != "false" })
+    }
+    out
+}
+
+priv fn Reader.build(r: Reader, b: Node, vars: Vars) -> images.BuildOptions needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    for (key, _) in b.entries() {
+        if !"context dockerfile args labels target secrets no_cache pull tags platforms cache_from cache_to".split(" ").contains(key) && !key.starts_with("x-") {
+            fail core.Failed { why: "build: $key isn't supported by clot" }
+        }
+    }
+    let context = engine.absolute(first_of(b.text_of("context"), "."), r.dir)
+    let o = images.BuildOptions {
+        context: context.clone(), file: b.text_of("dockerfile"), tags: b.texts_of("tags"), labels: texts(b.get("labels") ?? Node.Nothing), target: b.text_of("target"),
+        no_cache: b.is_on("no_cache"), pull: b.is_on("pull"),
+    }
+    if o.file != "" { o.file = engine.absolute(o.file, context) }
+    for (name, value) in (b.get("args") ?? Node.Nothing).entries() {
+        if !(value is .Nothing) { o.args.insert(name.clone(), value.text()); continue }
+        if vars.get(name) is .Some(own) { o.args.insert(name.clone(), own) }
+    }
+    for s in b.list_of("secrets") {
+        let name = if s is .Table { .. } { s.text_of("source") } else { s.text() }
+        let known = r.secrets.get(name) ?? fail core.Failed { why: "build refers to undefined secret $name: invalid compose project" }
+        // One that can't be read is left out: `down` needs none, and a build says which one it misses.
+        let value = if known.text_of("file") != "" { std.sys.Fs.read_text(engine.absolute(known.text_of("file"), r.dir)) ?? continue } else { vars.get(known.text_of("environment")) ?? continue }
+        o.secrets.insert(first_of(s.text_of("target"), name), value)
+    }
+    o
+}

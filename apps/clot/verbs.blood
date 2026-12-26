@@ -1,0 +1,240 @@
+/// Commands that make, run and end containers.
+namespace clot
+
+fn verbs(p: core.Paths, words: Vec<str>) -> Option<u8> needs { images.Host } fails { core.Failed, Usage } {
+    let args = words.slice(1, words.len())
+    let code: u8 = match words[0] {
+        "run" => run_container(p, args)?,
+        "create" => create_container(p, args)?,
+        "start" => start_containers(p, args)?,
+        "stop" => for_each(p, read_flags("stop", args, "s,signal= t,time= timeout=")?)?,
+        "restart" => for_each(p, read_flags("restart", args, "s,signal= t,time= timeout=")?)?,
+        "kill" => for_each(p, read_flags("kill", args, "s,signal=")?)?,
+        "pause" => for_each(p, read_flags("pause", args, "")?)?,
+        "unpause" => for_each(p, read_flags("unpause", args, "")?)?,
+        "wait" => for_each(p, read_flags("wait", args, "")?)?,
+        "rm" | "remove" => for_each(p, read_flags("rm", args, "depend f,force i,ignore l,link t,time= v,volumes")?)?,
+        "exists" => exists(p, read_flags("container exists", args, "")?)?,
+        "unshare" => unshare(p, args)?,
+        "exec" => exec(p, args)?,
+        "attach" => attach(p, read_flags("attach", args, "detach-keys= no-stdin sig-proxy=")?)?,
+        "rename" => rename(p, read_flags("rename", args, "")?)?,
+        "boot" => boot(p, read_flags("boot", args, "")?)?,
+        "cp" => copy(p, read_flags("cp", args, "a,archive L,follow-link q,quiet")?)?,
+        _ => return .None,
+    }
+    .Some(code)
+}
+
+priv fn run_container(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let g = read_flags("run", args, RUN_OPTIONS, false)?
+    let c = make(p, g)?
+    if g.on("detach") {
+        let started = try engine.start(p, c)
+        // Also when it can't start: the container is there.
+        say(c.id)
+        started?
+        return 0
+    }
+    engine.run(p, c, c.stdin_open, g.last("sig-proxy") != "false")?.to_u8()
+}
+
+priv fn create_container(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    say(make(p, read_flags("create", args, RUN_OPTIONS, false)?)?.id)
+    0
+}
+
+priv fn make(p: core.Paths, g: Given) -> core.Container needs { images.Host } fails { core.Failed, Usage } {
+    let draft = container_from(p, g)?
+    if draft.tty && draft.stdin_open && !g.on("detach") && g.command == "run" && !is_terminal(0) {
+        fail Usage { why: "cannot attach stdin to a TTY-enabled container because stdin is not a terminal" }
+    }
+    let file = g.last("cidfile")
+    if file != "" && (std.sys.Fs.exists(file) ?? false) { fail Usage { why: "docker: container ID file found, make sure the other container isn't running or delete $file", code: 125 } }
+    let pull: images.Pull = match g.last("pull") {
+        "" | "missing" => .Missing,
+        "always" => .Always,
+        "never" => .Never,
+        other => fail Usage { why: "invalid pull option: '$other': must be one of \"always\", \"missing\" or \"never\"", code: 125 },
+    }
+    sandbox.enter(p)?
+    let c = engine.create(p, move draft, pull)?
+    if file != "" { let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(c.id)) }
+    c
+}
+
+fn is_terminal(fd: i32) -> bool needs { core.Sys } {
+    let size = core.Winsize { rows: 0, cols: 0, xpixel: 0, ypixel: 0 }
+    // TIOCGWINSZ
+    (try core.Sys.ioctl_winsize(fd, 0x5413, mut size)) is .Ok(_)
+}
+
+/// Not one of Docker's: what its daemon does when the computer starts. `install.sh` has systemd run it.
+priv fn boot(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(0)?
+    sandbox.enter(p)?
+    let waiting: Vec<core.Container> = []
+    for c in core.containers(p) { if engine.comes_back(p, c) { waiting.push(c.clone()) } }
+    // Those that share another's network can only start after it.
+    waiting.sort_by_key(|c| c.network_mode.starts_with("container:"))
+    let code: u8 = 0
+    for c in waiting {
+        if (try engine.start(p, c)) is .Err(e) {
+            std.sys.Stdio.eprintln("${c.name}: ${e.why}")
+            code = 1
+        } else {
+            say(c.name)
+        }
+    }
+    code
+}
+
+priv fn start_containers(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let g = read_flags("start", args, "a,attach detach-keys= i,interactive")?
+    if !g.on("attach") && !g.on("interactive") { return for_each(p, g)? }
+    if g.words.len() != 1 { fail Usage { why: "you cannot start and attach multiple containers at once" } }
+    sandbox.enter(p)?
+    let c = core.find_container(p, g.words[0])?
+    engine.run(p, c, g.on("interactive") && c.stdin_open, true)?.to_u8()
+}
+
+/// Does the command to every container named, at the same time, since stopping one can take ten seconds.
+/// Prints the names that went well in the order they were given, and the errors.
+priv fn for_each(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    sandbox.enter(p)?
+    let sides: Vec<core.Side> = []
+    if g.words.len() > 1 {
+        for name in g.words {
+            let side = core.split()?
+            if side.pid == 0 { side.finish_with(try act(p, g, name)) }
+            sides.push(side)
+        }
+    }
+    let failed: Vec<str> = []
+    for i in 0..g.words.len() {
+        let name = g.words[i].clone()
+        let done = if sides.len() == 0 { try act(p, g, name) } else { try sides[i].answer() }
+        match done {
+            .Ok(line) => say(line),
+            .Err(e) => {
+                // `rm -f` is about the result: gone is gone.
+                if g.command == "rm" && (g.on("force") || g.on("ignore")) && e.why.starts_with("No such container") { continue }
+                std.sys.Stdio.eprintln("Error response from daemon: ${if g.command == "kill" { "cannot kill container: $name: " } else { "" }}${e.why}")
+                failed.push(name)
+            },
+        }
+    }
+    if failed.len() == 0 { return 0 }
+    if g.command == "start" { std.sys.Stdio.eprintln("failed to start containers: ${std.text.join(failed, ", ")}") }
+    1
+}
+
+/// Returns what to print.
+priv fn act(p: core.Paths, g: Given, name: str) -> str needs { images.Host } fails { core.Failed } {
+    let c = core.find_container(p, name)?
+    match g.command {
+        "start" => engine.start(p, c)?,
+        "stop" => monitor.stop(p, with_signal(c, g), timeout(c, g)?)?,
+        "restart" => engine.restart(p, with_signal(c, g), timeout(c, g)?)?,
+        "rm" => {
+            let patience = if g.has("time") { timeout(c, g)? } else { 0 }
+            if g.on("depend") { remove_guests(p, c, g, patience)? }
+            engine.remove(p, c, g.on("force"), g.on("volumes"), patience)?
+        },
+        "wait" => return "${monitor.wait(p, c.id)?}",
+        _ => {
+            if !core.alive(p, c.id) { fail core.Failed { why: "container ${c.id} is not running" } }
+            if g.command == "kill" { monitor.kill(p, c.id, if g.has("signal") { g.last("signal") } else { "KILL" })? } else { monitor.pause(p, c.id, g.command == "pause")? }
+        },
+    }
+    name.clone()
+}
+
+/// Those that live in the container's network, and theirs.
+priv fn remove_guests(p: core.Paths, c: core.Container, g: Given, patience: u64) needs { images.Host } fails { core.Failed } {
+    for other in core.containers(p) {
+        if other.network_mode != "container:${c.id}" { continue }
+        remove_guests(p, other, g, patience)?
+        engine.remove(p, other, g.on("force"), g.on("volumes"), patience)?
+    }
+}
+
+// Podman's own commands, for scripts written for it.
+
+priv fn exists(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { Usage } {
+    g.need(1)?
+    if (try core.find_container(p, g.words[0])) is .Ok(_) { 0 } else { 1 }
+}
+
+/// Runs a program of the host that sees users and volumes as the engine does.
+priv fn unshare(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed } {
+    let program = args.clone()
+    if program.len() == 0 { program.push(std.sys.Env.var("SHELL") ?? "/bin/sh") }
+    sandbox.become_program(p, program, [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()])?
+    0
+}
+
+priv fn with_signal(c: core.Container, g: Given) -> core.Container {
+    let out = c.clone()
+    if g.has("signal") { out.stop_signal = g.last("signal") }
+    out
+}
+
+/// A negative time waits for as long as it takes.
+priv fn timeout(c: core.Container, g: Given) -> u64 fails { core.Failed } {
+    let text = if g.has("timeout") { g.last("timeout") } else { g.last("time") }
+    if text == "" { return c.stop_timeout }
+    let n = std.text.parse_i64(text) ?? fail core.Failed { why: "invalid timeout $text" }
+    if n < 0 { 1000000000 } else { n.to_u64() }
+}
+
+priv fn exec(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let g = read_flags("exec", args, "d,detach detach-keys= e,env= env-file= i,interactive privileged t,tty u,user= w,workdir=", false)?
+    g.need(2)?
+    if g.on("tty") && g.on("interactive") && !g.on("detach") && !is_terminal(0) {
+        fail Usage { why: "cannot attach stdin to a TTY-enabled container because stdin is not a terminal" }
+    }
+    let c = core.find_container(p, g.words[0])?
+    let e = core.Exec {
+        args: g.words.slice(1, g.words.len()), env: environment(g)?, cwd: g.last("workdir"), user: g.last("user"), tty: g.on("tty"), stdin: g.on("interactive"),
+        privileged: g.on("privileged"),
+    }
+    sandbox.enter(p)?
+    try { monitor.exec(p, c, e, g.on("detach"))?.to_u8() } catch { e => {
+        if e.code != 126 && e.code != 127 { fail e }
+        // On standard output, where Docker has it.
+        say("OCI runtime exec failed: exec failed: unable to start container process: ${e.why}")
+        e.code
+    } }
+}
+
+priv fn attach(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    monitor.attach(p, core.find_container(p, g.words[0])?, !g.on("no-stdin"), g.last("sig-proxy") != "false")?.to_u8()
+}
+
+priv fn rename(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(2)?
+    engine.rename(p, core.find_container(p, g.words[0])?, g.words[1])?
+    0
+}
+
+/// One side is `container:path`, the other a path of the host. Those with a colon in them start with "/" or ".".
+priv fn copy(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(2)?
+    let (from, to) = (g.words[0].clone(), g.words[1].clone())
+    let out = in_container(from)
+    if out && in_container(to) { fail Usage { why: "copying between containers is not supported" } }
+    if !out && !in_container(to) { fail Usage { why: "must specify at least one container source" } }
+    if from == "-" || to == "-" { fail Usage { why: "docker cp: tar streams (-) aren't supported by clot yet" } }
+    if !out && !(std.sys.Fs.exists(from) ?? true) { fail Usage { why: "lstat ${engine.absolute(from, std.sys.Fs.read_link("/proc/self/cwd") ?? "/")}: no such file or directory" } }
+    let inner = if out { from.clone() } else { to.clone() }
+    let colon = inner.find(":") ?? 0
+    sandbox.enter(p)?
+    engine.copy(p, core.find_container(p, inner[0..colon])?, inner[colon + 1..inner.len()], if out { to } else { from }, out, g.on("archive"))?
+    if !g.on("quiet") { std.sys.Stdio.eprintln("Successfully copied to $to") }
+    0
+}
+
+priv fn in_container(word: str) -> bool { word.contains(":") && !word.starts_with("/") && !word.starts_with(".") }

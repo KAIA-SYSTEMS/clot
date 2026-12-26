@@ -1,0 +1,157 @@
+namespace core
+
+/// Where clot keeps things. `CLOT_ROOT` and `CLOT_RUN` replace both, which gives tests a private engine.
+@derive(std.Eq, std.Show) pub struct Paths { root: str, run: str }
+
+pub fn Paths.from_env() -> Paths needs { std.sys.Env } fails { Failed } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? "$home/.local/share"
+    let root = std.sys.Env.var("CLOT_ROOT") ?? "$data/clot"
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "$root/run"
+    let run = std.sys.Env.var("CLOT_RUN") ?? "$runtime/clot"
+    if !root.starts_with("/") || !run.starts_with("/") {
+        fail Failed { why: "CLOT_ROOT and CLOT_RUN must be absolute paths", code: 125 }
+    }
+    Paths { root, run }
+}
+
+pub fn Paths.images(p: Paths) -> str { "${p.root}/images" }
+pub fn Paths.container(p: Paths, id: str) -> str { "${p.root}/containers/$id" }
+pub fn Paths.volume(p: Paths, name: str) -> str { "${p.root}/volumes/$name" }
+pub fn Paths.volume_data(p: Paths, name: str) -> str { "${p.root}/volumes/$name/_data" }
+
+/// 64 lowercase hex characters, like Docker's ids.
+pub fn new_id() -> str needs { std.sys.Random } fails { Failed } {
+    let bytes = std.sys.Random.bytes(32) ?? fail Failed { why: "no random numbers", code: 125 }
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out
+}
+
+/// The first twelve characters, as people see an id.
+pub fn short(id: str) -> str { id[0..std.num.min(12, id.len())].clone() }
+
+priv fn read<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Failed } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail Failed { why: "cannot read $path" },
+    }
+    try { std.json.decode<T>(text)? } catch { e => fail Failed { why: "$path: ${e.format()}" } }
+}
+
+/// Replaces the file in one step, so readers never see half a record. It doesn't wait for the disk (2 ms a file):
+/// losing power can lose the last seconds of records, never damage an older one.
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch { _ => fail Failed { why: "cannot write $path" } }
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return []
+    let out: Vec<str> = [e.name.clone() for e in entries if !e.name.starts_with(".")]
+    out.sort()
+    out
+}
+
+pub fn save_container(p: Paths, c: Container) needs { std.sys.Fs } fails { Failed } {
+    make_dir(p.container(c.id))?
+    write("${p.container(c.id)}/config.json", std.json.encode(c))?
+}
+
+pub fn load_container(p: Paths, id: str) -> Container needs { std.sys.Fs } fails { Failed } {
+    read<Container>("${p.container(id)}/config.json")?
+}
+
+pub fn save_state(p: Paths, id: str, s: State) needs { std.sys.Fs } fails { Failed } {
+    write("${p.container(id)}/state.json", std.json.encode(s))?
+}
+
+pub fn load_state(p: Paths, id: str) -> State needs { std.sys.Fs } fails { Failed } {
+    if !(std.sys.Fs.exists("${p.container(id)}/state.json") ?? false) { return State {} }
+    read<State>("${p.container(id)}/state.json")?
+}
+
+/// Every complete container, oldest first. Ones being created or removed right now are left out.
+pub fn containers(p: Paths) -> Vec<Container> needs { std.sys.Fs } {
+    let out: Vec<Container> = []
+    for id in names("${p.root}/containers") {
+        if (try load_container(p, id)) is .Ok(c) { out.push(c.clone()) }
+    }
+    out.sort_by({ (a: Container, b: Container) -> Ordering => a.created.cmp(b.created) })
+    out
+}
+
+/// Finds a container the way Docker does: full id, then exact name, then a unique id prefix.
+pub fn find_container(p: Paths, given: str) -> Container needs { std.sys.Fs } fails { Failed } {
+    let all = containers(p)
+    for c in all { if c.id == given { return c.clone() } }
+    let name = std.text.strip_prefix(given, "/") ?? given.clone()
+    for c in all { if c.name == name { return c.clone() } }
+    let hits: Vec<Container> = [c.clone() for c in all if given != "" && c.id.starts_with(given)]
+    if hits.len() == 1 { return hits[0].clone() }
+    if hits.len() > 1 { fail Failed { why: "multiple IDs found with provided prefix: $given" } }
+    fail Failed { why: "No such container: $given" }
+}
+
+pub fn save_network(p: Paths, n: Network) needs { std.sys.Fs } fails { Failed } {
+    make_dir("${p.root}/networks")?
+    write("${p.root}/networks/${n.name}", std.json.encode(n))?
+}
+
+pub fn networks(p: Paths) -> Vec<Network> needs { std.sys.Fs } {
+    let out: Vec<Network> = []
+    for name in names("${p.root}/networks") {
+        if (try read<Network>("${p.root}/networks/$name")) is .Ok(n) { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn save_volume(p: Paths, v: Volume) needs { std.sys.Fs } fails { Failed } {
+    make_dir(p.volume_data(v.name))?
+    write("${p.volume(v.name)}/volume.json", std.json.encode(v))?
+}
+
+pub fn load_volume(p: Paths, name: str) -> Volume needs { std.sys.Fs } fails { Failed } { read<Volume>("${p.volume(name)}/volume.json")? }
+
+pub fn volumes(p: Paths) -> Vec<Volume> needs { std.sys.Fs } {
+    let out: Vec<Volume> = []
+    for name in names("${p.root}/volumes") {
+        if (try read<Volume>("${p.volume(name)}/volume.json")) is .Ok(v) { out.push(v.clone()) }
+    }
+    out
+}
+
+/// Takes the lock file at `path`, waiting its turn. `core.close` lets go, and so does the end of the process.
+/// Any number can hold it `shared`, but not together with one who doesn't.
+pub fn lock(path: str, shared: bool = false) -> i32 needs { Sys } fails { Failed } {
+    // O_RDWR | O_CREAT | O_CLOEXEC
+    let fd = provide { std.mem.Arena } { ok(try Sys.open(cstr(path)?, 0x80042, 0o600), "lock $path")? }
+    // LOCK_SH, LOCK_EX
+    let _ = ok(try Sys.flock(fd, if shared { 1 } else { 2 }), "lock $path")?
+    fd
+}
+
+/// Held `shared` from making or finding a volume until the container that uses it is stored, and alone to delete one.
+pub fn lock_volumes(p: Paths, shared: bool) -> i32 needs { Sys, std.sys.Fs } fails { Failed } {
+    make_dir("${p.root}/volumes")?
+    lock("${p.root}/volumes/.lock", shared)?
+}
+
+/// Held while a name is claimed, changed or given up. Take it after a container's lock, never before.
+pub fn lock_names(p: Paths) -> i32 needs { Sys, std.sys.Fs } fails { Failed } {
+    make_dir("${p.root}/names")?
+    lock("${p.root}/names/.lock")?
+}
+
+/// Held by whoever creates, starts, stops or removes the container.
+pub fn lock_container(p: Paths, id: str) -> i32 needs { Sys } fails { Failed } { lock("${p.container(id)}/lock")? }
+
+/// True while the container's monitor lives: it holds a lock that the kernel drops when it dies.
+pub fn alive(p: Paths, id: str) -> bool needs { Sys } {
+    let fd = open_path("${p.container(id)}/monitor.lock", 0) ?? return false
+    defer close(fd)
+    // LOCK_SH | LOCK_NB
+    (try Sys.flock(fd, 5)) is .Err(_)
+}

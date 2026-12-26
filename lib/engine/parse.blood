@@ -1,0 +1,147 @@
+/// The small texts people write in options and Compose files: ports, volumes, sizes, times.
+namespace engine
+
+priv fn bad(move why: str) -> core.Failed { core.Failed { why, code: 125 } }
+
+/// "1.5" CPUs in billionths.
+pub fn parse_cpus(text: str) -> u64 fails { core.Failed } {
+    let n = std.num.parse_f64(text) ?? fail bad("failed to parse $text as a rational number")
+    (n * 1000000000.0).to_u64()
+}
+
+/// "no", "always", "unless-stopped", "on-failure" or "on-failure:3".
+pub fn parse_restart(text: str) -> core.Restart fails { core.Failed } {
+    let name = text.split(":")[0].clone()
+    let count = std.text.strip_prefix(text, "on-failure:") ?? "0"
+    match name {
+        "" | "no" => core.Restart {},
+        "always" => core.Restart { policy: .Always },
+        "unless-stopped" => core.Restart { policy: .UnlessStopped },
+        "on-failure" => core.Restart { policy: .OnFailure, max_retries: std.text.parse_u64(count) ?? fail bad("invalid restart policy format: maximum retry count must be an integer") },
+        _ => fail bad("invalid restart policy: unknown policy '$name'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'"),
+    }
+}
+
+/// "80", "8080:80", "127.0.0.1::5432", "[::1]:80:80/udp" and ranges like "8000-8010:80-90".
+pub fn parse_ports(text: str) -> Vec<core.Port> fails { core.Failed } {
+        let slash = text.rfind("/") ?? text.len()
+    let spec = text[0..slash].clone()
+    let protocol = if slash == text.len() { "tcp" } else { text[slash + 1..text.len()].lower() }
+    if protocol != "tcp" && protocol != "udp" { fail bad("invalid proto: $protocol") }
+    let ip = ""
+    let sides: Vec<str> = []
+    if spec.starts_with("[") {
+        let close = spec.find("]:") ?? fail bad("invalid containerPort: $text")
+        ip = spec[1..close].clone()
+        sides = spec[close + 2..spec.len()].clone().split(":")
+    } else {
+        sides = spec.split(":")
+        if sides.len() == 3 { ip = sides[0].clone(); sides = sides.slice(1, 3) }
+    }
+    if sides.len() > 2 { fail bad("invalid containerPort: $text") }
+    let inside = range(sides[sides.len() - 1]) ?? fail bad("invalid containerPort: $text")
+    let host = if sides.len() == 2 && sides[0] != "" && sides[0] != "0" { range(sides[0]) ?? fail bad("invalid hostPort: ${sides[0]}") } else { (0u64, 0u64) }
+    let count = inside.1 - inside.0
+    // One container port may ask for the first free one of a range; anything else goes pair by pair.
+    if host.0 != 0 && host.1 - host.0 != count { fail bad("invalid ranges specified for container and host Ports: ${sides[1]} and ${sides[0]}") }
+    let out: Vec<core.Port> = []
+    for i in 0..count + 1 {
+        out.push(core.Port { host_ip: ip.clone(), host_port: if host.0 == 0 { 0 } else { host.0 + i }, container_port: inside.0 + i, protocol: protocol.clone() })
+    }
+    out
+}
+
+/// Fails with nothing to say: the caller knows what it read.
+priv fn range(text: str) -> (u64, u64) fails { std.NotFound } {
+    let ends = text.split("-")
+    let first = std.text.parse_u64(ends[0]) ?? fail std.NotFound {}
+    let last = if ends.len() == 1 { first } else { std.text.parse_u64(ends[1]) ?? fail std.NotFound {} }
+    if ends.len() > 2 || first == 0 || last < first || last > 65535 { fail std.NotFound {} }
+    (first, last)
+}
+
+/// `-v`: "/data", "name:/data" or "/host:/data:ro". A path that starts with "." or "~" is found from `dir`.
+pub fn parse_volume(text: str, dir: str) -> core.Mount needs { std.sys.Env } fails { core.Failed } {
+    let parts = text.split(":")
+    if parts.len() > 3 || text == "" { fail bad("invalid volume specification: '$text'") }
+    if parts.len() == 1 { return checked(core.Mount { kind: .Volume, target: text.clone() }, text)? }
+    let m = core.Mount { kind: .Volume, source: parts[0].clone(), target: parts[1].clone() }
+    if m.source == "" { fail bad("invalid volume specification: '$text'") }
+    for option in (parts.get(2) ?? "").split(",") {
+        match option {
+            "ro" | "readonly" => m.read_only = true,
+            "nocopy" => m.no_copy = true,
+            // SELinux labels, macOS caching and mount propagation change nothing here.
+            "" | "rw" | "z" | "Z" | "cached" | "delegated" | "consistent" | "private" | "rprivate" | "slave" | "rslave" | "shared" | "rshared" => (),
+            _ => fail bad("invalid mode: ${parts[2]}"),
+        }
+    }
+    if is_path(m.source) {
+        m.kind = .Bind
+        m.source = absolute(m.source, dir)
+        m.make_source = true
+    }
+    checked(m, text)?
+}
+
+pub fn is_path(source: str) -> bool { source.starts_with("/") || source.starts_with(".") || source.starts_with("~") }
+
+pub fn absolute(path: str, dir: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    if path == "~" || path.starts_with("~/") { return std.path.normalize("$home/${path[1..path.len()]}") }
+    std.path.normalize(std.path.join(dir, path))
+}
+
+priv fn checked(move m: core.Mount, text: str) -> core.Mount fails { core.Failed } {
+    let kind = match m.kind { .Bind => "bind", .Volume => "volume", .Tmpfs => "tmpfs" }
+    if !m.target.starts_with("/") { fail bad("invalid volume specification: '$text': invalid mount config for type \"$kind\": invalid mount path: '${m.target}' mount path must be absolute") }
+    if std.path.normalize(m.target) == "/" { fail bad("invalid volume specification: '$text': invalid mount config: destination can't be '/'") }
+    m
+}
+
+/// `--mount`: "type=bind,source=/host,target=/data,readonly".
+pub fn parse_mount(text: str, dir: str) -> core.Mount needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let m = core.Mount { kind: .Volume, target: "" }
+    let options: Vec<str> = []
+    for item in text.split(",") {
+        let key = (try { item.split_once("=")?.before.clone() } catch { _ => item.clone() }).lower()
+        let value = (try { item.split_once("=")?.after.clone() } catch { _ => "true" })
+        match key {
+            "type" => m.kind = match value { "bind" => .Bind, "volume" => .Volume, "tmpfs" => .Tmpfs, _ => fail bad("invalid argument \"$text\" for \"--mount\" flag: mount type unknown: \"$value\"") },
+            "source" | "src" => m.source = value,
+            "target" | "dst" | "destination" => m.target = value,
+            "readonly" | "ro" => m.read_only = value == "true" || value == "1",
+            "volume-nocopy" => m.no_copy = value == "true" || value == "1",
+            "tmpfs-size" => options.push("size=${core.parse_bytes(value)?}"),
+            "tmpfs-mode" => options.push("mode=$value"),
+            "bind-propagation" | "consistency" | "bind-recursive" | "volume-driver" => (),
+            _ => fail bad("invalid argument \"$text\" for \"--mount\" flag: unknown option '$key' in '$item'"),
+        }
+    }
+    if m.target == "" { fail bad("invalid argument \"$text\" for \"--mount\" flag: target is required") }
+    m.options = std.text.join(options, ",")
+    if m.kind is .Bind {
+        m.source = absolute(m.source, dir)
+        if !(std.sys.Fs.exists(m.source) ?? false) { fail bad("invalid mount config for type \"bind\": bind source path does not exist: ${m.source}") }
+    }
+    checked(m, text)?
+}
+
+/// Lines of an env file: "NAME=value", or "NAME" for the caller's own value.
+pub fn parse_env_file(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { core.Failed } {
+    let text = std.sys.Fs.read_text(path) ?? fail bad("open $path: no such file or directory")
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let l = line.trim_start().clone()
+        if l == "" || l.starts_with("#") { continue }
+        if env_item(l) is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+/// "NAME=value", or "NAME" with the caller's value. None when the caller has no such variable.
+pub fn env_item(text: str) -> Option<str> needs { std.sys.Env } {
+    if text.contains("=") { return .Some(text.clone()) }
+    let value = std.sys.Env.var(text) ?? return .None
+    .Some("$text=$value")
+}

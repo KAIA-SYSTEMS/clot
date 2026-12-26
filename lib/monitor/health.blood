@@ -1,0 +1,127 @@
+/// Health checks, exactly when Docker runs them. Looking sooner would find things ready that aren't: while PostgreSQL
+/// sets itself up, `pg_isready` says yes before the database exists.
+namespace monitor
+
+struct Check {
+    /// Monotonic times in ns; 0 is never.
+    next: u64 = 0
+    deadline: u64 = 0
+    born: u64 = 0
+    began: u64 = 0
+    pid: i32 = 0
+    output: i32 = -1
+    text: std.bytes.Bytes
+    started: u64 = 0
+    late: bool = false
+}
+
+fn Check.new() -> Check { Check { text: std.bytes.Bytes.new() } }
+
+fn Monitor.begin_checks(mut m: Monitor) needs { core.Host } {
+    m.check = Check.new()
+    let .Some(h) = m.c.health else { return }
+    if h.probe.len() == 0 || h.probe[0] == "NONE" { return }
+    m.state.health = .Starting
+    m.check.born = std.sys.Clock.now()
+    m.plan_check(h, m.check.born)
+}
+
+/// The first look too comes only after an interval. The start period has an interval of its own.
+fn Monitor.plan_check(mut m: Monitor, h: core.Healthcheck, at: u64) {
+    let settled = m.check.born + h.start_period
+    m.check.next = if m.state.health == .Starting && at < settled { std.num.min(at + h.start_interval, settled) } else { at + h.interval }
+}
+
+/// The poll timeout that also wakes up for the next check.
+fn Monitor.until_check(m: Monitor, timeout: i64) -> i64 needs { std.sys.Clock } {
+    // A frozen container isn't looked at, and one look too late is ended only once.
+    if m.state.status == .Paused || m.check.late { return timeout }
+    let due = if m.check.pid > 0 { m.check.deadline } else { m.check.next }
+    if due == 0 { return timeout }
+    let at = std.sys.Clock.now()
+    let left = if due > at { ((due - at) / 1000000 + 1).to_i64() } else { 0 }
+    if timeout < 0 { left } else { std.num.min(timeout, left) }
+}
+
+fn Monitor.tick_check(mut m: Monitor) needs { core.Host } {
+    if m.ended is .Some(_) || m.pid == 0 || m.state.status == .Paused { return }
+    let at = std.sys.Clock.now()
+    if m.check.pid > 0 {
+        if at >= m.check.deadline && !m.check.late {
+            m.check.late = true
+            let _ = try core.Sys.kill(m.check.pid, 9)
+        }
+        return
+    }
+    if m.check.next == 0 || at < m.check.next { return }
+    let .Some(h) = m.c.health else { return }
+    m.check.next = 0
+    m.check.began = at
+    m.check.started = now()
+    m.check.late = false
+    m.check.text.clear()
+    if (try m.start_check(h.clone())) is .Err(e) {
+        m.check.text.push_str(e.why)
+        m.end_check(e.code.to_i32())
+    } else {
+        m.check.deadline = at + h.timeout
+    }
+}
+
+fn Monitor.start_check(mut m: Monitor, h: core.Healthcheck) needs { core.Host } fails { core.Failed } {
+    let args: Vec<str> = if h.probe[0] == "CMD-SHELL" { ["/bin/sh", "-c"] } else { [] }
+    args.append_move(h.probe.slice(1, h.probe.len()))
+    let ends = core.pipe()?
+    let null = core.raise(core.open_path("/dev/null", 0)?)?
+    let pid = try sandbox.exec(m.p, m.c, m.pid, core.Exec { args }, sandbox.Io { stdin: null, stdout: ends.b, stderr: ends.b })
+    core.close(null)
+    core.close(ends.b)
+    if pid is .Err(e) {
+        core.close(ends.a)
+        fail e.clone()
+    }
+    core.unblock(ends.a)?
+    m.check.output = ends.a
+    m.check.pid = pid?
+}
+
+fn Monitor.read_check(mut m: Monitor) needs { core.Sys } {
+    if core.take(m.check.output, mut m.check.text) is .None {
+        core.close(m.check.output)
+        m.check.output = -1
+    }
+    if m.check.text.len() > 4096 { m.check.text.truncate(4096) }
+}
+
+fn Monitor.end_check(mut m: Monitor, code: i32) needs { core.Host } {
+    if m.check.output >= 0 {
+        m.read_check()
+        if m.check.output >= 0 { core.close(m.check.output) }
+        m.check.output = -1
+    }
+    m.check.pid = 0
+    let late = m.check.late
+    m.check.late = false
+    let .Some(h) = m.c.health else { return }
+    let output = std.text.from_utf8_lossy(m.check.text)
+    if late { output = "Health check exceeded timeout (${h.timeout / 1000000000}s)" }
+    m.state.probes.push(core.Probe { start: m.check.started, end: now(), exit_code: if late { -1 } else { code }, output })
+    if m.state.probes.len() > 5 { let _ = try m.state.probes.remove(0) }
+
+    if code == 0 && !late {
+        m.state.health = .Healthy
+        m.state.failing_streak = 0
+    } else if m.state.health != .Starting || m.check.began >= m.check.born + h.start_period {
+        m.state.failing_streak += 1
+        if m.state.failing_streak >= h.retries { m.state.health = .Unhealthy }
+    }
+    m.plan_check(h, std.sys.Clock.now())
+    m.save()
+}
+
+fn Monitor.drop_check(mut m: Monitor) needs { core.Sys } {
+    if m.check.output >= 0 { core.close(m.check.output) }
+    // Its process died with the container; collecting it keeps the table clean.
+    if m.check.pid > 0 { let _ = try core.wait_for(m.check.pid) }
+    m.check = Check.new()
+}

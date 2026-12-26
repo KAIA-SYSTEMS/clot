@@ -1,0 +1,322 @@
+/// `docker network`, `docker volume`, `docker image`, `docker system`, and the short forms of the image commands.
+namespace clot
+
+fn groups(p: core.Paths, words: Vec<str>) -> Option<u8> needs { images.Host } fails { core.Failed, Usage } {
+    let args = words.slice(1, words.len())
+    let code: u8 = match words[0] {
+        "network" => networks_group(p, args)?,
+        "volume" => volumes_group(p, args)?,
+        "image" => image_group(p, args)?,
+        "images" => image_group(p, with("ls", args))?,
+        "rmi" => image_group(p, with("rm", args))?,
+        "pull" | "push" | "tag" | "build" | "save" | "load" => image_group(p, words)?,
+        "buildx" => {
+            let inner = args.get(0) ?? ""
+            if inner == "version" { say("github.com/docker/buildx v0.29.0 clot"); return .Some(0) }
+            if inner == "prune" { return .Some(system_group(p, with("builder", args))?) }
+            if inner != "build" && inner != "b" { fail Usage { why: "docker: 'docker buildx $inner' isn't supported by clot" } }
+            image_group(p, with("build", args.slice(1, args.len())))?
+        },
+        "builder" | "system" => system_group(p, words)?,
+        "prune" => prune(p, "container", args)?,
+        _ => return .None,
+    }
+    .Some(code)
+}
+
+priv fn with(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+priv fn unknown(group: str, verb: str) -> Usage { Usage { why: "docker: unknown command: docker $group $verb\n\nRun 'docker $group --help' for more information" } }
+
+/// Removes every one named, and goes on after a failure.
+priv fn remove_all(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    sandbox.enter(p)?
+    let code: u8 = 0
+    for name in g.words {
+        match try remove_one(p, g, name) {
+            .Ok(line) => say(line),
+            .Err(e) => { std.sys.Stdio.eprintln("Error response from daemon: ${e.why}"); code = 1 },
+        }
+    }
+    code
+}
+
+/// Returns what to print.
+priv fn remove_one(p: core.Paths, g: Given, name: str) -> str needs { images.Host } fails { core.Failed } {
+    match g.command {
+        "network rm" => net.remove(p, name)?,
+        "volume rm" => engine.volume_remove(p, name, g.on("force"))?,
+        _ => return std.text.join(images.remove(p, name, g.on("force"))?, "\n"),
+    }
+    name.clone()
+}
+
+// Networks
+
+@derive(std.Json) priv struct NetworkRow { CreatedAt: str, Driver: str, ID: str, IPv4: str = "true", IPv6: str = "false", Internal: str, Labels: str, Name: str, Scope: str = "local" }
+
+priv fn networks_group(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let verb = args.get(0) ?? ""
+    let rest = args.slice(std.num.min(1, args.len()), args.len())
+    match verb {
+        "create" => {
+            let g = read_flags("network create", rest, "attachable d,driver= gateway= internal ip-range= ipam-driver= ipv4= ipv6 label= o,opt= scope= subnet=")?
+            g.need(1)?
+            if g.has("driver") && g.last("driver") != "bridge" { fail Usage { why: "Error response from daemon: could not find plugin ${g.last("driver")} in v1 plugin registry: plugin not found" } }
+            say(net.create(p, g.words[0], g.last("subnet"), g.on("internal"), pairs(g.all("label")))?.id)
+            0
+        },
+        "ls" | "list" => list_networks(p, read_flags("network ls", rest, "f,filter= format= no-trunc q,quiet")?)?,
+        "rm" | "remove" => remove_all(p, read_flags("network rm", rest, "f,force")?)?,
+        "inspect" => { let g = read_flags("network inspect", rest, "f,format= v,verbose")?; g.need(1)?; show_objects(p, g, "network")? },
+        "prune" => prune(p, "network", rest)?,
+        _ => fail unknown("network", verb),
+    }
+}
+
+priv fn list_networks(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let filters = g.all("filter")
+    check_filters(filters, "id name label driver type scope")?
+    let _ = net.find(p, "bridge")?
+    let all = core.networks(p)
+    for name in ["host", "none"] { all.push(core.Network { id: name.clone(), name: name.clone(), created: 0, driver: if name == "host" { "host" } else { "null" }, subnet: "", gateway: "" }) }
+    all.sort_by({ (a: core.Network, b: core.Network) -> Ordering => a.name.cmp(b.name) })
+    let rows: Vec<Row> = []
+    for n in all {
+        let named = any_fits(filters, "name", { (v: str) -> bool => name_fits(v, n.name) })
+        let known = any_fits(filters, "id", { (v: str) -> bool => n.id.starts_with(v) })
+        let driven = any_fits(filters, "driver", { (v: str) -> bool => v == n.driver })
+        let typed = any_fits(filters, "type", { (v: str) -> bool => (v == "custom") == (n.subnet != "" && n.name != "bridge") })
+        if !named || !known || !driven || !typed || !labels_fit(filters, n.labels) { continue }
+        let id = if g.on("no-trunc") { n.id.clone() } else { core.short(n.id) }
+        if g.on("quiet") { say(id); continue }
+        rows.push(Row { view: fields(NetworkRow { CreatedAt: local_time(n.created), Driver: n.driver.clone(), ID: id, Internal: "${n.internal}", Labels: labels_text(n.labels), Name: n.name.clone() }), labels: n.labels.clone() })
+    }
+    if g.on("quiet") { return 0 }
+    show_rows(rows, g.last("format"), "{{.ID}}\t{{.Name}}\t{{.Driver}}\t{{.Scope}}", titles([("ID", "NETWORK ID"), ("Name", "NAME"), ("Driver", "DRIVER"), ("Scope", "SCOPE"), ("Labels", "LABELS"), ("CreatedAt", "CREATED AT"), ("Internal", "INTERNAL"), ("IPv4", "IPV4"), ("IPv6", "IPV6")]))?
+    0
+}
+
+/// True without a filter of this kind.
+priv fn any_fits(filters: Vec<str>, kind: str, fits: (str) -> bool) -> bool {
+    let values = filter_values(filters, kind)
+    for v in values { if fits(v) { return true } }
+    values.len() == 0
+}
+
+// Volumes
+
+@derive(std.Json) priv struct VolumeRow { Availability: str = "N/A", Driver: str = "local", Group: str = "N/A", Labels: str, Links: str = "N/A", Mountpoint: str, Name: str, Scope: str = "local", Size: str = "N/A", Status: str = "N/A" }
+
+priv fn volumes_group(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let verb = args.get(0) ?? ""
+    let rest = args.slice(std.num.min(1, args.len()), args.len())
+    match verb {
+        "create" => {
+            let g = read_flags("volume create", rest, "d,driver= label= name= o,opt=")?
+            sandbox.enter(p)?
+            say(engine.volume_create(p, if g.words.len() > 0 { g.words[0].clone() } else { g.last("name") }, pairs(g.all("label")), in_memory(g)?)?.name)
+            0
+        },
+        "ls" | "list" => list_volumes(p, read_flags("volume ls", rest, "f,filter= format= q,quiet cluster")?)?,
+        "rm" | "remove" => remove_all(p, read_flags("volume rm", rest, "f,force")?)?,
+        "inspect" => { let g = read_flags("volume inspect", rest, "f,format=")?; g.need(1)?; show_objects(p, g, "volume")? },
+        "prune" => prune(p, "volume", rest)?,
+        _ => fail unknown("volume", verb),
+    }
+}
+
+/// `--opt type=tmpfs --opt device=tmpfs --opt o=size=100m`: the options for a volume in memory.
+priv fn in_memory(g: Given) -> Option<str> fails { Usage } {
+    let given = pairs(g.all("opt"))
+    if given.len() == 0 { return .None }
+    if (given.get("type") ?? "") != "tmpfs" { fail Usage { why: "docker: clot has volumes in a folder of its own or with --opt type=tmpfs, and no other kind" } }
+    .Some(given.get("o") ?? "")
+}
+
+priv fn list_volumes(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let filters = g.all("filter")
+    check_filters(filters, "name label driver dangling")?
+    let used: Set<str> = Set.new()
+    for c in core.containers(p) { for m in c.mounts { if m.kind is .Volume { let _ = used.insert(m.source.clone()) } } }
+    let rows: Vec<Row> = []
+    for v in core.volumes(p) {
+        let named = any_fits(filters, "name", { (w: str) -> bool => name_fits(w, v.name) })
+        let driven = any_fits(filters, "driver", { (w: str) -> bool => w == "local" })
+        let loose = any_fits(filters, "dangling", { (w: str) -> bool => (w == "true" || w == "1") != used.contains(v.name) })
+        if !named || !driven || !loose || !labels_fit(filters, v.labels) { continue }
+        if g.on("quiet") { say(v.name); continue }
+        rows.push(Row { view: fields(VolumeRow { Labels: labels_text(v.labels), Mountpoint: p.volume_data(v.name), Name: v.name.clone() }), labels: v.labels.clone() })
+    }
+    if g.on("quiet") { return 0 }
+    show_rows(rows, g.last("format"), "{{.Driver}}\t{{.Name}}", titles([("Driver", "DRIVER"), ("Name", "VOLUME NAME"), ("Labels", "LABELS"), ("Mountpoint", "MOUNTPOINT"), ("Scope", "SCOPE"), ("Size", "SIZE")]))?
+    0
+}
+
+// Images
+
+@derive(std.Json) priv struct ImageRow { Containers: str = "N/A", CreatedAt: str, CreatedSince: str, Digest: str, ID: str, Repository: str, SharedSize: str = "N/A", Size: str, Tag: str, UniqueSize: str = "N/A" }
+
+priv const BUILD_OPTIONS: str = "add-host= allow= annotation= attest= build-arg= build-context= builder= cache-from= cache-to= f,file= iidfile= label= load metadata-file= network= no-cache no-cache-filter= o,output= platform= progress= provenance= pull push q,quiet rm force-rm sbom= secret= shm-size= ssh= t,tag= target= ulimit="
+
+priv fn image_group(p: core.Paths, args: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let verb = args.get(0) ?? ""
+    let rest = args.slice(std.num.min(1, args.len()), args.len())
+    match verb {
+        "ls" | "list" => list_images(p, read_flags("images", rest, "a,all digests f,filter= format= no-trunc q,quiet tree")?)?,
+        "rm" | "remove" => remove_all(p, read_flags("rmi", rest, "f,force no-prune platform=")?)?,
+        "inspect" => { let g = read_flags("image inspect", rest, "f,format= platform=")?; g.need(1)?; show_objects(p, g, "image")? },
+        "exists" => { let g = read_flags("image exists", rest, "")?; g.need(1)?; if (try images.inspect(p, g.words[0])) is .Ok(_) { 0 } else { 1 } },
+        "tag" => { let g = read_flags("tag", rest, "")?; g.need(2)?; sandbox.enter(p)?; images.tag(p, g.words[0], g.words[1])?; 0 },
+        "pull" => {
+            let g = read_flags("pull", rest, "a,all-tags disable-content-trust platform= q,quiet")?
+            g.need(1)?
+            check_platform(g.last("platform"))?
+            sandbox.enter(p)?
+            let held = images.hold(p)?
+            let _ = images.get(p, g.words[0], .Always, g.on("quiet"))?
+            core.close(held)
+            say(images.full_name(g.words[0])?)
+            0
+        },
+        "save" => save(p, read_flags("save", rest, "format= m,multi-image-archive o,output= platform= q,quiet")?)?,
+        "load" => load(p, read_flags("load", rest, "i,input= platform= q,quiet")?)?,
+        "build" => build(p, read_flags("build", rest, BUILD_OPTIONS)?)?,
+        "prune" => prune(p, "image", rest)?,
+        _ => fail unknown("image", verb),
+    }
+}
+
+priv fn save(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    g.need(1)?
+    if g.has("format") && g.last("format") != "docker-archive" { fail Usage { why: "docker: save --format ${g.last("format")} isn't supported by clot" } }
+    let file = g.last("output")
+    if file == "" && is_terminal(1) { fail Usage { why: "cowardly refusing to save to a terminal. Use the -o flag or redirect" } }
+    sandbox.enter(p)?
+    let held = images.hold(p)?
+    defer core.close(held)
+    images.write_archive(p, g.words, file)?
+    0
+}
+
+priv fn load(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let file = g.last("input")
+    if file == "" && is_terminal(0) { fail Usage { why: "requested load from stdin, but stdin is empty" } }
+    sandbox.enter(p)?
+    let held = images.hold(p)?
+    defer core.close(held)
+    for name in images.read_archive(p, if file == "" { "/proc/self/fd/0" } else { file })? { say(name) }
+    0
+}
+
+priv fn build(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    if g.words.len() != 1 { fail Usage { why: "docker: 'docker buildx build' requires 1 argument\n\nUsage:  docker buildx build [OPTIONS] PATH | URL | -" } }
+    for name in ["push", "ssh", "build-context", "add-host"] { if g.has(name) { fail Usage { why: "docker: build --$name isn't supported by clot" } } }
+    if g.has("network") && g.last("network") != "host" && g.last("network") != "default" { fail Usage { why: "docker: build --network=${g.last("network")} isn't supported by clot" } }
+    if g.words[0].contains("://") { fail Usage { why: "docker: clot builds from a folder or standard input, not from ${g.words[0]}" } }
+    check_platform(g.last("platform"))?
+    let dest = local_output(g)?
+    let args: Map<str, str> = Map.new()
+    for item in g.all("build-arg") { if engine.env_item(item) is .Some(e) { let e = e.clone(); args.insert(e.split("=")[0].clone(), e[(e.find("=") ?? 0) + 1..e.len()].clone()) } }
+    let given = secrets(g)?
+    sandbox.enter(p)?
+    let id = try {
+        images.build(p, images.BuildOptions {
+            context: g.words[0].clone(), file: g.last("file"), tags: g.all("tag"), args, labels: pairs(g.all("label")), target: g.last("target"), no_cache: g.on("no-cache"),
+            fresh_stages: [n.trim().lower() for n in std.text.join(g.all("no-cache-filter"), ",").split(",") if n.trim() != ""], dest,
+            pull: g.on("pull"), quiet: g.on("quiet") || g.last("progress") == "quiet", secrets: given,
+        })?
+    } catch { e => fail Usage { why: if e.code == 130 { "ERROR: ${e.why}" } else { "ERROR: failed to build: failed to solve: ${e.why}" } } }
+    if id == "" { return 0 }
+    if g.has("iidfile") { let _ = try std.sys.Fs.write_atomic(g.last("iidfile"), std.bytes.of_str(id)) }
+    if g.on("quiet") { say(id) }
+    0
+}
+
+/// The folder of `--output type=local,dest=x`, or "" to keep the image only here, where `docker` and `image` put it too.
+priv fn local_output(g: Given) -> str fails { Usage } {
+    let text = g.last("output")
+    if text == "" { return "" }
+    if !text.contains("=") && text != "-" { return text }
+    let given = pairs(text.split(","))
+    let kind = given.get("type") ?? ""
+    if kind == "docker" || kind == "image" { return "" }
+    if kind != "local" { fail Usage { why: "docker: build --output type=$kind isn't supported by clot" } }
+    given.get("dest") ?? fail Usage { why: "ERROR: failed to build: dest is required for local exporter" }
+}
+
+priv fn list_images(p: core.Paths, g: Given) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let filters = g.all("filter")
+    check_filters(filters, "reference label dangling before since")?
+    let wanted = filter_values(filters, "reference")
+    if g.words.len() > 0 { wanted.push(g.words[0].clone()) }
+    let rows: Vec<Row> = []
+    for i in images.list(p)? {
+        let loose = any_fits(filters, "dangling", { (v: str) -> bool => (v == "true") == (i.tags.len() == 0) })
+        if !loose || !labels_fit(filters, i.labels) { continue }
+        let id = if g.on("no-trunc") { i.id.clone() } else { core.short(std.text.strip_prefix(i.id, "sha256:") ?? "") }
+        let created = std.time.parse_rfc3339(i.created) ?? std.time.Timestamp { ns: 0 }
+        let tags = i.tags.clone()
+        if tags.len() == 0 { tags.push("<none>:<none>") }
+        let shown: Vec<str> = []
+        for t in tags {
+            let colon = t.rfind(":") ?? t.len()
+            let fits = wanted.len() == 0
+            for w in wanted { if t == w || t[0..colon] == w || reference_fits(w, t) { fits = true } }
+            if !fits { continue }
+            shown.push(t.clone())
+            rows.push(Row { view: fields(ImageRow {
+                CreatedAt: local_time(created.ns.to_u64()), CreatedSince: ago(created.ns.to_u64()), Digest: if i.digest == "" { "<none>" } else { i.digest.clone() }, ID: id.clone(),
+                Repository: t[0..colon].clone(), Tag: t[std.num.min(colon + 1, t.len())..t.len()].clone(), Size: size_text(i.size),
+            }), labels: i.labels.clone() })
+        }
+        if g.on("quiet") && shown.len() > 0 { say(id) }
+    }
+    if g.on("quiet") { return 0 }
+    show_rows(rows, g.last("format"), if g.on("digests") { "{{.Repository}}\t{{.Tag}}\t{{.Digest}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}" } else { "{{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedSince}}\t{{.Size}}" }, titles([
+        ("Repository", "REPOSITORY"), ("Tag", "TAG"), ("Digest", "DIGEST"), ("ID", "IMAGE ID"), ("CreatedSince", "CREATED"), ("CreatedAt", "CREATED AT"), ("Size", "SIZE"),
+    ]))?
+    0
+}
+
+/// `*` stands for anything within one part of the name.
+priv fn reference_fits(pattern: str, tag: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return false }
+    if !tag.starts_with(parts[0]) || !tag.ends_with(parts[parts.len() - 1]) { return false }
+    let at: u64 = 0
+    for part in parts { at = (tag.find_from(part, at) ?? return false) + part.len() }
+    true
+}
+
+/// `docker builder prune` and `docker system prune` and `df`.
+priv fn system_group(p: core.Paths, words: Vec<str>) -> u8 needs { images.Host } fails { core.Failed, Usage } {
+    let verb = words.get(1) ?? ""
+    let rest = words.slice(std.num.min(2, words.len()), words.len())
+    match "${words[0]} $verb" {
+        "builder prune" => prune(p, "builder", rest)?,
+        "system prune" => prune(p, "system", rest)?,
+        "system df" => disk_use(p, read_flags("system df", rest, "format= v,verbose")?)?,
+        _ => fail unknown(words[0], verb),
+    }
+}
+
+/// "id=token,env=TOKEN" or "id=token,src=path"; with the id alone, a variable or file of that name.
+priv fn secrets(g: Given) -> Map<str, str> needs { core.Host } fails { core.Failed } {
+    let out: Map<str, str> = Map.new()
+    for text in g.all("secret") {
+        let given = pairs(text.split(","))
+        let id = given.get("id") ?? fail core.Failed { why: "invalid secret \"$text\": it has no id" }
+        let file = given.get("src") ?? given.get("source") ?? ""
+        let name = given.get("env") ?? id
+        // Without its variable the build runs, and says so if a step can't do without the secret.
+        let value = if file == "" { std.sys.Env.var(name) ?? continue } else { std.sys.Fs.read_text(file) ?? fail core.Failed { why: "failed to stat $file: no such file or directory" } }
+        out.insert(id.clone(), value)
+    }
+    out
+}

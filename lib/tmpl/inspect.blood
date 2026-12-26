@@ -1,0 +1,358 @@
+/// What `docker inspect` prints, in the shape of Docker's API 1.52. Templates read the same objects.
+namespace tmpl
+
+@derive(std.Json) priv struct StateView {
+    Status: str
+    Running: bool
+    Paused: bool
+    Restarting: bool
+    OOMKilled: bool
+    Dead: bool
+    Pid: u64
+    ExitCode: i32
+    Error: str
+    StartedAt: str
+    FinishedAt: str
+    @std.Json(omit_empty: true)
+    Health: Option<HealthView> = .None
+}
+@derive(std.Json) priv struct HealthView { Status: str, FailingStreak: u64, Log: Vec<ProbeView> }
+@derive(std.Json) priv struct ProbeView { Start: str, End: str, ExitCode: i32, Output: str }
+
+@derive(std.Json) priv struct Binding { HostIp: str, HostPort: str }
+@derive(std.Json) priv struct MountView { Type: str, Name: str = "", Source: str, Destination: str, Driver: str = "", Mode: str = "", RW: bool, Propagation: str = "" }
+@derive(std.Json) priv struct EndpointView {
+    IPAMConfig: Option<IpamView> = .None
+    Links: Option<Vec<str>> = .None
+    Aliases: Option<Vec<str>> = .None
+    DriverOpts: Option<Map<str, str>> = .None
+    GwPriority: u64 = 0
+    NetworkID: str
+    EndpointID: str = ""
+    Gateway: str = ""
+    IPAddress: str = ""
+    MacAddress: str = ""
+    IPPrefixLen: u64 = 0
+    IPv6Gateway: str = ""
+    GlobalIPv6Address: str = ""
+    GlobalIPv6PrefixLen: u64 = 0
+    DNSNames: Option<Vec<str>> = .None
+}
+@derive(std.Json) priv struct IpamView { IPv4Address: str }
+@derive(std.Json) priv struct NetworkSettings { SandboxID: str, SandboxKey: str, Ports: Map<str, Option<Vec<Binding>>>, Networks: Map<str, EndpointView> }
+
+@derive(std.Json) priv struct HealthcheckView { Test: Vec<str>, Interval: u64, Timeout: u64, StartPeriod: u64, StartInterval: u64, Retries: u64 }
+@derive(std.Json) priv struct Nothing {}
+@derive(std.Json) priv struct ConfigView {
+    Hostname: str
+    Domainname: str = ""
+    User: str
+    AttachStdin: bool = false
+    AttachStdout: bool = true
+    AttachStderr: bool = true
+    ExposedPorts: Map<str, Nothing>
+    Tty: bool
+    OpenStdin: bool
+    StdinOnce: bool = false
+    Env: Vec<str>
+    Cmd: Option<Vec<str>>
+    Healthcheck: Option<HealthcheckView>
+    Image: str
+    Volumes: Option<Map<str, Nothing>>
+    WorkingDir: str
+    Entrypoint: Option<Vec<str>>
+    Labels: Map<str, str>
+    StopSignal: str
+    StopTimeout: u64
+}
+@derive(std.Json) priv struct LogConfig { Type: str, Config: Map<str, str> }
+@derive(std.Json) priv struct RestartView { Name: str, MaximumRetryCount: u64 }
+@derive(std.Json) priv struct UlimitView { Name: str, Hard: i64, Soft: i64 }
+@derive(std.Json) priv struct HostConfig {
+    Binds: Option<Vec<str>>
+    LogConfig: LogConfig
+    NetworkMode: str
+    PortBindings: Map<str, Option<Vec<Binding>>>
+    RestartPolicy: RestartView
+    AutoRemove: bool
+    CapAdd: Option<Vec<str>>
+    CapDrop: Option<Vec<str>>
+    Dns: Vec<str>
+    ExtraHosts: Option<Vec<str>>
+    Privileged: bool
+    ReadonlyRootfs: bool
+    SecurityOpt: Option<Vec<str>>
+    Tmpfs: Map<str, str>
+    ShmSize: u64
+    Sysctls: Map<str, str>
+    Memory: u64
+    NanoCpus: u64
+    PidsLimit: Option<u64>
+    Ulimits: Vec<UlimitView>
+    Init: bool
+}
+@derive(std.Json) priv struct ContainerView {
+    Id: str
+    Created: str
+    Path: str
+    Args: Vec<str>
+    State: StateView
+    Image: str
+    ResolvConfPath: str
+    HostnamePath: str
+    HostsPath: str
+    LogPath: str
+    Name: str
+    RestartCount: u64
+    Driver: str = "overlayfs"
+    Platform: str = "linux"
+    HostConfig: HostConfig
+    Mounts: Vec<MountView>
+    Config: ConfigView
+    NetworkSettings: NetworkSettings
+}
+
+pub fn container(p: core.Paths, c: core.Container, s: core.State) -> std.json.Value needs { std.sys.Fs } fails { core.Failed } {
+    let words = c.entrypoint.clone()
+    for a in c.cmd { words.push(a.clone()) }
+    let dir = p.container(c.id)
+    value(ContainerView {
+        Id: c.id.clone(), Created: when(c.created), Path: words[0].clone(), Args: words.slice(1, words.len()), State: state(c, s), Image: c.image_id.clone(),
+        ResolvConfPath: "$dir/resolv.conf", HostnamePath: "$dir/hostname", HostsPath: "$dir/hosts", LogPath: "$dir/log",
+        Name: "/${c.name}", RestartCount: s.restarts, HostConfig: host_config(p, c), Mounts: [mount(p, m) for m in c.mounts if !(m.kind is .Tmpfs)],
+        Config: config(c), NetworkSettings: network_settings(p, c, s),
+    })?
+}
+
+priv fn value<T: std.Json>(x: T) -> std.json.Value fails { core.Failed } {
+    std.json.Value.parse(std.json.encode(x)) ?? fail core.Failed { why: "cannot describe it as JSON", code: 125 }
+}
+
+/// Docker's zero time for what hasn't happened.
+pub fn when(ns: u64) -> str { if ns == 0 { "0001-01-01T00:00:00Z" } else { std.time.format_rfc3339(std.time.Timestamp { ns: ns.to_i64() }) } }
+
+pub fn status_word(s: core.Status) -> str {
+    match s { .Created => "created", .Running => "running", .Paused => "paused", .Restarting => "restarting", .Exited => "exited", .Dead => "dead" }
+}
+pub fn health_word(h: core.Health) -> str { match h { .None => "none", .Starting => "starting", .Healthy => "healthy", .Unhealthy => "unhealthy" } }
+
+priv fn state(c: core.Container, s: core.State) -> StateView {
+    let health: Option<HealthView> = .None
+    if c.health is .Some(_) {
+        let log: Vec<ProbeView> = [ProbeView { Start: when(b.start), End: when(b.end), ExitCode: b.exit_code, Output: b.output.clone() } for b in s.probes]
+        health = .Some(HealthView { Status: if s.health is .None { "starting" } else { health_word(s.health) }, FailingStreak: s.failing_streak, Log: log })
+    }
+    StateView {
+        Status: status_word(s.status), Running: s.status is .Running || s.status is .Paused || s.status is .Restarting, Paused: s.status is .Paused,
+        Restarting: s.status is .Restarting, OOMKilled: s.oom_killed, Dead: s.status is .Dead, Pid: s.pid, ExitCode: s.exit_code, Error: s.error.clone(),
+        StartedAt: when(s.started), FinishedAt: when(s.finished), Health: health,
+    }
+}
+
+priv fn some(list: Vec<str>) -> Option<Vec<str>> { if list.len() == 0 { .None } else { .Some(list.clone()) } }
+
+/// People look things up by name, and Go sorts maps.
+priv fn sorted(m: Map<str, str>) -> Map<str, str> {
+    let names = m.keys()
+    names.sort()
+    let out: Map<str, str> = Map.new()
+    for k in names { out.insert(k.clone(), m.get(k) ?? "") }
+    out
+}
+
+/// One list for each port, IPv4 and IPv6 apart as Docker has it. `exposed` ones without a host port are null.
+priv fn bindings(ports: Vec<core.Port>, exposed: Vec<str>) -> Map<str, Option<Vec<Binding>>> {
+    let out: Map<str, Option<Vec<Binding>>> = Map.new()
+    for e in exposed { out.insert(e.clone(), .None) }
+    for port in ports {
+        let key = "${port.container_port}/${port.protocol}"
+        let list = (out.get(key) ?? .None) ?? []
+        list.push(Binding { HostIp: port.host_ip.clone(), HostPort: if port.host_port == 0 { "" } else { "${port.host_port}" } })
+        out.insert(key, .Some(list))
+    }
+    out
+}
+
+priv fn mount(p: core.Paths, m: core.Mount) -> MountView {
+    if m.kind is .Volume {
+        return MountView { Type: "volume", Name: m.source.clone(), Source: p.volume_data(m.source), Destination: m.target.clone(), Driver: "local", Mode: if m.read_only { "ro" } else { "z" }, RW: !m.read_only }
+    }
+    MountView { Type: "bind", Source: m.source.clone(), Destination: m.target.clone(), Mode: if m.read_only { "ro" } else { "" }, RW: !m.read_only, Propagation: "rprivate" }
+}
+
+priv fn host_config(p: core.Paths, c: core.Container) -> HostConfig {
+    let binds: Vec<str> = ["${m.source}:${m.target}${if m.read_only { ":ro" } else { "" }}" for m in c.mounts if m.kind is .Bind || (m.kind is .Volume && !m.anonymous)]
+    let tmpfs: Map<str, str> = Map.new()
+    for m in c.mounts { if m.kind is .Tmpfs { tmpfs.insert(m.target.clone(), m.options.clone()) } }
+    HostConfig {
+        Binds: some(binds), LogConfig: LogConfig { Type: "json-file", Config: Map.new() },
+        NetworkMode: if c.network_mode == "bridge" && c.networks.len() > 0 { c.networks[0].network.clone() } else { c.network_mode.clone() },
+        PortBindings: bindings(c.ports, []), RestartPolicy: RestartView { Name: policy_word(c.restart.policy), MaximumRetryCount: c.restart.max_retries },
+        AutoRemove: c.auto_remove, CapAdd: some(c.cap_add), CapDrop: some(c.cap_drop), Dns: c.dns.clone(), ExtraHosts: some(c.extra_hosts), Privileged: c.privileged,
+        ReadonlyRootfs: c.read_only, SecurityOpt: some(c.security_opt), Tmpfs: tmpfs, ShmSize: c.shm_size, Sysctls: sorted(c.sysctls), Memory: c.memory,
+        NanoCpus: c.nano_cpus, PidsLimit: if c.pids_limit == 0 { .None } else { .Some(c.pids_limit) }, Ulimits: [ulimit(u) for u in c.ulimits], Init: c.init,
+    }
+}
+
+priv fn policy_word(r: core.RestartPolicy) -> str { match r { .No => "no", .Always => "always", .OnFailure => "on-failure", .UnlessStopped => "unless-stopped" } }
+
+/// "nofile=1024:2048" or "nofile=1024".
+priv fn ulimit(text: str) -> UlimitView {
+    let sides = text.split("=")
+    let numbers = (sides.get(1) ?? "").split(":")
+    let soft = std.text.parse_i64(numbers[0]) ?? -1
+    UlimitView { Name: sides[0].clone(), Soft: soft, Hard: std.text.parse_i64(numbers.get(1) ?? "") ?? soft }
+}
+
+priv fn config(c: core.Container) -> ConfigView {
+    let exposed: Map<str, Nothing> = Map.new()
+    let names = c.exposed.clone()
+    names.sort()
+    for e in names { exposed.insert(e.clone(), Nothing {}) }
+    let volumes: Map<str, Nothing> = Map.new()
+    for m in c.mounts { if m.anonymous { volumes.insert(m.target.clone(), Nothing {}) } }
+    let health: Option<HealthcheckView> = .None
+    if c.health is .Some(h) {
+        health = .Some(HealthcheckView { Test: h.probe.clone(), Interval: h.interval, Timeout: h.timeout, StartPeriod: h.start_period, StartInterval: h.start_interval, Retries: h.retries })
+    }
+    ConfigView {
+        Hostname: c.hostname.clone(), User: c.user.clone(), AttachStdin: c.stdin_open, ExposedPorts: exposed, Tty: c.tty, OpenStdin: c.stdin_open, StdinOnce: c.stdin_open,
+        Env: c.env.clone(), Cmd: some(c.cmd), Healthcheck: health, Image: c.image.clone(), Volumes: if volumes.len() == 0 { .None } else { .Some(volumes) },
+        WorkingDir: c.cwd.clone(), Entrypoint: some(c.entrypoint), Labels: sorted(c.labels), StopSignal: c.stop_signal.clone(), StopTimeout: c.stop_timeout,
+    }
+}
+
+priv fn network_settings(p: core.Paths, c: core.Container, s: core.State) -> NetworkSettings needs { std.sys.Fs } {
+    let all = core.networks(p)
+    let networks: Map<str, EndpointView> = Map.new()
+    if c.network_mode == "host" || c.network_mode == "none" { networks.insert(c.network_mode.clone(), EndpointView { NetworkID: "" }) }
+    if c.network_mode == "bridge" { for a in c.networks { networks.insert(a.network.clone(), endpoint(c, s, a, all)) } }
+    NetworkSettings { SandboxID: "", SandboxKey: if s.pid > 0 { "/proc/${s.pid}/ns/net" } else { "" }, Ports: if s.pid > 0 { bindings(both_families(s.ports), c.exposed) } else { Map.new() }, Networks: networks }
+}
+
+priv fn endpoint(c: core.Container, s: core.State, a: core.Attachment, all: Vec<core.Network>) -> EndpointView {
+    let v = EndpointView { NetworkID: "", Aliases: some(a.aliases) }
+    if a.ip != "" { v.IPAMConfig = .Some(IpamView { IPv4Address: a.ip.clone() }) }
+    for n in all { if n.name == a.network { v.NetworkID = n.id.clone() } }
+    if a.network != "bridge" {
+        let names: Vec<str> = [c.name.clone()]
+        for n in a.aliases { names.push(n.clone()) }
+        names.push(core.short(c.id))
+        v.DNSNames = .Some(names)
+    }
+    for e in s.endpoints {
+        if e.network != a.network { continue }
+        v.IPAddress = e.ip.clone()
+        v.MacAddress = e.mac.clone()
+        v.Gateway = e.gateway.clone()
+        v.IPPrefixLen = e.prefix
+    }
+    v
+}
+
+@derive(std.Json) priv struct PoolView { Subnet: str, Gateway: str = "" }
+@derive(std.Json) priv struct IpamSettings { Driver: str, Options: Option<Map<str, str>>, Config: Vec<PoolView> }
+@derive(std.Json) priv struct MemberView { Name: str, EndpointID: str, MacAddress: str, IPv4Address: str, IPv6Address: str }
+@derive(std.Json) priv struct NetworkView {
+    Name: str
+    Id: str
+    Created: str
+    Scope: str = "local"
+    Driver: str
+    EnableIPv4: bool = true
+    EnableIPv6: bool = false
+    IPAM: IpamSettings
+    Internal: bool
+    Attachable: bool = false
+    Ingress: bool = false
+    ConfigOnly: bool = false
+    Containers: Map<str, MemberView>
+    Options: Map<str, str>
+    Labels: Map<str, str>
+}
+
+/// `members` are the running containers with their state.
+pub fn network(n: core.Network, members: Vec<core.Container>, states: Vec<core.State>) -> std.json.Value fails { core.Failed } {
+    let containers: Map<str, MemberView> = Map.new()
+    for i in 0..members.len() {
+        for e in states[i].endpoints {
+            if e.network != n.name { continue }
+            containers.insert(members[i].id.clone(), MemberView { Name: members[i].name.clone(), EndpointID: "", MacAddress: e.mac.clone(), IPv4Address: "${e.ip}/${e.prefix}", IPv6Address: "" })
+        }
+    }
+    let pools: Vec<PoolView> = if n.subnet == "" { [] } else { [PoolView { Subnet: n.subnet.clone(), Gateway: n.gateway.clone() }] }
+    value(NetworkView {
+        Name: n.name.clone(), Id: n.id.clone(), Created: when(n.created), Driver: n.driver.clone(), IPAM: IpamSettings { Driver: "default", Options: .None, Config: pools },
+        Internal: n.internal, Containers: containers, Options: Map.new(), Labels: sorted(n.labels),
+    })?
+}
+
+@derive(std.Json) priv struct VolumeView { CreatedAt: str, Driver: str, Labels: Option<Map<str, str>>, Mountpoint: str, Name: str, Options: Option<Map<str, str>>, Scope: str }
+
+pub fn volume(p: core.Paths, v: core.Volume) -> std.json.Value fails { core.Failed } {
+    value(VolumeView {
+        CreatedAt: when(v.created), Driver: "local", Labels: if v.labels.len() == 0 { .None } else { .Some(sorted(v.labels)) }, Mountpoint: p.volume_data(v.name),
+        Name: v.name.clone(), Options: .None, Scope: "local",
+    })?
+}
+
+@derive(std.Json) priv struct ImageConfig {
+    User: str
+    ExposedPorts: Option<Map<str, Nothing>>
+    Env: Vec<str>
+    Entrypoint: Option<Vec<str>>
+    Cmd: Option<Vec<str>>
+    Healthcheck: Option<HealthcheckView>
+    Volumes: Option<Map<str, Nothing>>
+    WorkingDir: str
+    Labels: Option<Map<str, str>>
+    StopSignal: str
+}
+@derive(std.Json) priv struct RootFs { Type: str, Layers: Vec<str> }
+@derive(std.Json) priv struct ImageView {
+    Id: str
+    RepoTags: Vec<str>
+    RepoDigests: Vec<str>
+    Created: str
+    Config: ImageConfig
+    Architecture: str
+    Os: str = "linux"
+    Size: u64
+    RootFS: RootFs
+}
+
+pub fn image(i: images.Image) -> std.json.Value fails { core.Failed } {
+    let digests: Vec<str> = []
+    if i.digest != "" { for t in i.tags { digests.push("${t[0..t.rfind(":") ?? t.len()]}@${i.digest}") } }
+    let health: Option<HealthcheckView> = .None
+    if i.health is .Some(h) {
+        health = .Some(HealthcheckView { Test: h.probe.clone(), Interval: h.interval, Timeout: h.timeout, StartPeriod: h.start_period, StartInterval: h.start_interval, Retries: h.retries })
+    }
+    value(ImageView {
+        Id: i.id.clone(), RepoTags: i.tags.clone(), RepoDigests: digests, Created: i.created.clone(), Architecture: i.architecture.clone(), Size: i.size,
+        Config: ImageConfig {
+            User: i.user.clone(), ExposedPorts: marks(i.exposed), Env: i.env.clone(), Entrypoint: some(i.entrypoint), Cmd: some(i.cmd), Healthcheck: health,
+            Volumes: marks(i.volumes), WorkingDir: i.cwd.clone(), Labels: if i.labels.len() == 0 { .None } else { .Some(sorted(i.labels)) }, StopSignal: i.stop_signal.clone(),
+        },
+        RootFS: RootFs { Type: "layers", Layers: i.layers.clone() },
+    })?
+}
+
+/// Go's way to write a set.
+priv fn marks(names: Vec<str>) -> Option<Map<str, Nothing>> {
+    if names.len() == 0 { return .None }
+    let out: Map<str, Nothing> = Map.new()
+    for n in names { out.insert(n.clone(), Nothing {}) }
+    .Some(out)
+}
+
+/// By container port, then address. One on every address is open on IPv4 and IPv6, and Docker lists it twice.
+pub fn both_families(ports: Vec<core.Port>) -> Vec<core.Port> {
+    let out: Vec<core.Port> = []
+    for b in ports {
+        if b.host_ip != "" { out.push(b.clone()); continue }
+        for ip in ["0.0.0.0", "::"] { out.push(core.Port { host_ip: ip.clone(), ..b.clone() }) }
+    }
+    out.sort_by({ (a: core.Port, b: core.Port) -> Ordering => if a.container_port == b.container_port { a.host_ip.cmp(b.host_ip) } else { a.container_port.cmp(b.container_port) } })
+    out
+}
