@@ -305,7 +305,9 @@ pub fn find_process(pid: i32) -> i32 needs { core.Sys } fails { core.Failed } {
 
 /// The helper of `exec`.
 priv fn join(p: core.Paths, c: core.Container, pid: i32, e: core.Exec, io: Io, r: Rights, report: i32, number: i32) needs { core.Host } fails { core.Failed } {
-    let cgroup = open_cgroup(cgroup(p, c.id)?)?
+    let group = cgroup(p, c.id)?
+    come_inside(group)
+    let cgroup = open_cgroup(group)?
     use_io(io, false)?
     // The host's network namespace isn't ours to join, and this process is in it already.
     let network = if c.network_mode == "host" { 0 } else { NEWNET }

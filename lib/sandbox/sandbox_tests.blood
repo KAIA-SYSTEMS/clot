@@ -22,7 +22,10 @@ priv fn play(c: core.Container) -> Ran needs { core.Host } fails { core.Failed }
     let ends = core.pipe()?
     let child = core.ok(try core.Sys.fork(), "fork")?
     if child == 0 {
-        let code = try { watch(p, c, ends.b)? } catch { e => {
+        let code = try {
+            let monitor = fork(p)?
+            if monitor == 0 { watch(p, c, ends.b)? } else { core.wait_for(monitor)? }
+        } catch { e => {
             let _ = try core.write_all(ends.b, std.bytes.of_str(e.why))
             e.code.to_i32()
         } }

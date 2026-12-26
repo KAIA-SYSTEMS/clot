@@ -63,16 +63,21 @@ pub fn fork(p: core.Paths) -> i32 needs { core.Host } fails { core.Failed } {
     let cgroup = open_cgroup("$base/monitors")?
     defer core.close(cgroup)
     if (try clone_into(0, cgroup)) is .Ok(child) { return child }
-    // A login over ssh is outside the user's own tree, where only systemd may move processes.
     let child = core.ok(try core.Sys.fork(), "fork")?
-    if child == 0 { ask_to_move(base) }
+    if child == 0 { come_inside("$base/monitors") }
     child
 }
 
-priv fn ask_to_move(scope: str) needs { core.Host } {
+/// Moves this process to `group`, a cgroup in the engine's scope, if it's outside the user's own tree: in a login over ssh,
+/// a cron job or a CI runner. From there the kernel doesn't let it start one in the scope, and only systemd may move it.
+priv fn come_inside(group: str) needs { core.Host } {
     let me = core.Sys.getpid()
+    let tree = group[0..(group.find(".service/") ?? return)]
+    if cgroup_of(me).starts_with(tree) { return }
+    let sub = group.rfind("/") ?? return
+    let scope = group[0..sub]
     let unit = scope[(scope.rfind("/") ?? return) + 1..scope.len()]
-    let _ = busctl(["AttachProcessesToUnit", "ssau", unit.clone(), "/monitors", "1", "$me"])
+    let _ = busctl(["AttachProcessesToUnit", "ssau", unit.clone(), group[sub..group.len()].clone(), "1", "$me"])
 }
 
 /// The folder in /sys/fs/cgroup that holds a container's processes, or "" without systemd. The monitor writes

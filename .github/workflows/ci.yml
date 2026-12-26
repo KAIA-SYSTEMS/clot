@@ -45,3 +45,16 @@ jobs:
         env:
           CLOT_ROOT: ${{ github.workspace }}/target/test/root
           CLOT_RUN: ${{ github.workspace }}/target/test/run
+
+      # A runner is outside its user's systemd tree, like a login over ssh.
+      - name: Run real commands
+        run: |
+          set -euo pipefail
+          target/clot run -d --init --name box --memory 64m -p 127.0.0.1::80 alpine:3.22 sleep 300
+          test "$(target/clot exec box echo hello)" = hello
+          target/clot exec box sh -c 'cat /sys/fs/cgroup/memory.max' | grep -x 67108864
+          target/clot exec box wget -qO /dev/null https://example.com
+          printf 'FROM alpine:3.22\nRUN echo built > /x\n' | target/clot build -q -t made -
+          test "$(target/clot run --rm made cat /x)" = built
+          target/clot stop -t 1 box
+          target/clot rm box
