@@ -21,8 +21,13 @@ fi
 for tool in newuidmap newgidmap; do
     command -v $tool >/dev/null || { echo "$tool is missing: install the package shadow (Arch) or uidmap (Debian)" >&2; exit 1; }
 done
-command -v pasta >/dev/null || [ -x "$HOME/.local/lib/clot/pasta" ] || {
+pasta=$HOME/.local/lib/clot/pasta
+[ -x "$pasta" ] || pasta=$(command -v pasta) || {
     echo "pasta is missing: install the package passt, or containers have no way to the internet" >&2
+    exit 1
+}
+"$pasta" --help 2>&1 | grep -q -e --map-host-loopback || {
+    echo "$pasta is older than August 2024, and containers would have no internet. README.md says how to get a newer one." >&2
     exit 1
 }
 ./build.sh

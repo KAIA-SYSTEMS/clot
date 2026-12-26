@@ -10,6 +10,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.23"
+  PASTA_COMMIT: "a39d958da8eb1ca6b582648f328408623f0a04e4"
   BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
 
 jobs:
@@ -25,8 +26,16 @@ jobs:
       - name: Install what clot needs
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang libc6-dev passt uidmap
+          sudo apt-get install -y -qq --no-install-recommends clang libc6-dev uidmap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build pasta, as Ubuntu's is too old
+        run: |
+          set -euo pipefail
+          git clone -q https://passt.top/passt "$RUNNER_TEMP/passt"
+          git -C "$RUNNER_TEMP/passt" checkout -q "$PASTA_COMMIT"
+          make -s -C "$RUNNER_TEMP/passt" pasta
+          install -D "$RUNNER_TEMP/passt/pasta" ~/.local/lib/clot/pasta
 
       - name: Install Blood
         run: |

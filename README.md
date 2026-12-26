@@ -40,6 +40,15 @@ Needs x86-64 Linux with cgroups v2 and systemd, `newuidmap` (package `shadow` or
 ./install.sh --remove    # undo; containers and images stay
 ```
 
+On Ubuntu 24.04 two things are in the way:
+
+- Its `pasta` is too old; clot needs one from August 2024 or later. This puts one where clot looks first:
+  ```sh
+  git clone https://passt.top/passt && make -C passt pasta && install -D passt/pasta ~/.local/lib/clot/pasta
+  ```
+- It doesn't let programs without root make namespaces. `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0` allows that,
+  for every program and until the next restart.
+
 Images live in `~/.local/share/clot` (`CLOT_ROOT`). clot can't see Docker's own containers, images and volumes, and doesn't
 touch them; both can run side by side.
 

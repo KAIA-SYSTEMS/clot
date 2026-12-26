@@ -45,8 +45,10 @@ priv fn running(p: core.Paths, holder: i32) -> bool needs { std.sys.Fs } {
 
 priv fn find_pasta() -> Option<str> needs { core.Host } {
     if std.sys.Env.var("CLOT_PASTA") is .Some(path) { return .Some(path.clone()) }
+    // First, because someone who put it there did so for a reason: many distributions have one that's too old.
+    let own = "${std.sys.Env.var("HOME") ?? ""}/.local/lib/clot/pasta"
+    if std.sys.Fs.exists(own) ?? false { return .Some(own) }
     let path = std.sys.Env.var("PATH") ?? ""
     for dir in path.split(":") { if std.sys.Fs.exists("$dir/pasta") ?? false { return .Some("$dir/pasta") } }
-    let own = "${std.sys.Env.var("HOME") ?? ""}/.local/lib/clot/pasta"
-    if std.sys.Fs.exists(own) ?? false { .Some(own) } else { .None }
+    .None
 }

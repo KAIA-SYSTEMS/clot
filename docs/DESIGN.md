@@ -19,8 +19,8 @@ scripts and test suites written for Docker run unchanged with it first in PATH. 
   terminal, waits for process 1, calls `sandbox.finish` (clears the cgroup, reports out-of-memory kills), writes `state.json`, applies the restart policy, runs health checks and serves `attach.sock`.
 - **Port forwarder:** one child of the monitor. It opens listeners in the host's network namespace *before* anything starts (so a taken
   port fails the start), then joins the engine network namespace and copies bytes to the container's address.
-- **pasta:** one per holder, gives the engine network namespace outbound internet. Found as `$CLOT_PASTA`, then in PATH, then
-  `~/.local/lib/clot/pasta`. It accepts any source address, so there is no address translation and no firewall. Networks are kept
+- **pasta:** one per holder, gives the engine network namespace outbound internet. Found as `$CLOT_PASTA`, then
+  `~/.local/lib/clot/pasta`, then in PATH. It accepts any source address, so there is no address translation and no firewall. Networks are kept
   apart by routing: each bridge has its own routing table with its own subnet and the way out (or no way out, for an internal
   network). This computer's own loopback is 169.254.1.2 from inside, which is what `host-gateway` means;
   containers that don't ask for `host-gateway` have no route to it.
